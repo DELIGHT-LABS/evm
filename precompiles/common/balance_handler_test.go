@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -18,6 +17,7 @@ import (
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 	"github.com/cosmos/evm/x/vm/types/mocks"
 
+	sdkmath "cosmossdk.io/math"
 	storetypes "cosmossdk.io/store/types"
 
 	sdktestutil "github.com/cosmos/cosmos-sdk/testutil"
@@ -194,7 +194,8 @@ func TestAfterBalanceChange(t *testing.T) {
 	tKey := storetypes.NewTransientStoreKey("test_t")
 	ctx := sdktestutil.DefaultContext(storeKey, tKey)
 
-	stateDB := statedb.New(ctx, mocks.NewEVMKeeper(), statedb.NewEmptyTxConfig())
+	keeper := mocks.NewEVMKeeper()
+	stateDB := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
 
 	_, addrs, err := testutil.GeneratePrivKeyAddressPairs(2)
 	require.NoError(t, err)
@@ -204,7 +205,9 @@ func TestAfterBalanceChange(t *testing.T) {
 	receiver := common.BytesToAddress(receiverAcc)
 
 	// initial balance for spender
-	stateDB.AddBalance(spender, uint256.NewInt(5), tracing.BalanceChangeUnspecified)
+	require.NoError(t, keeper.SetAccount(ctx, spender, statedb.Account{Balance: uint256.NewInt(5)}))
+	require.Equal(t, uint256.NewInt(5), stateDB.GetBalance(spender))
+	require.True(t, stateDB.GetBalance(receiver).IsZero())
 
 	bankKeeper := cmnmocks.NewBankKeeper(t)
 	precisebankModuleAccAddr := authtypes.NewModuleAddress(precisebanktypes.ModuleName)
@@ -218,6 +221,8 @@ func TestAfterBalanceChange(t *testing.T) {
 	bh := bhf.NewBalanceHandler()
 	bh.BeforeBalanceChange(ctx)
 
+	require.NoError(t, keeper.SetAccount(ctx, spender, statedb.Account{Balance: uint256.NewInt(2)}))
+	require.NoError(t, keeper.SetAccount(ctx, receiver, statedb.Account{Balance: uint256.NewInt(3)}))
 	coins := sdk.NewCoins(sdk.NewInt64Coin(evmtypes.GetEVMCoinDenom(), 3))
 	ctx.EventManager().EmitEvents(sdk.Events{
 		banktypes.NewCoinSpentEvent(spenderAcc, coins),
@@ -229,6 +234,70 @@ func TestAfterBalanceChange(t *testing.T) {
 
 	require.Equal(t, "2", stateDB.GetBalance(spender).String())
 	require.Equal(t, "3", stateDB.GetBalance(receiver).String())
+
+	err = bh.AfterBalanceChange(ctx, stateDB)
+	require.NoError(t, err)
+
+	require.Equal(t, "2", stateDB.GetBalance(spender).String(), "a second pass must not apply the same events")
+	require.Equal(t, "3", stateDB.GetBalance(receiver).String(), "a second pass must not apply the same events")
+}
+
+func TestAfterBalanceChangeFractionalEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		delta      int64
+		expBalance string
+	}{
+		{name: "positive delta", delta: 3, expBalance: "8"},
+		{name: "negative delta", delta: -3, expBalance: "2"},
+		{name: "zero delta", delta: 0, expBalance: "5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupBalanceHandlerTest(t)
+
+			storeKey := storetypes.NewKVStoreKey("test")
+			tKey := storetypes.NewTransientStoreKey("test_t")
+			ctx := sdktestutil.DefaultContext(storeKey, tKey)
+			keeper := mocks.NewEVMKeeper()
+			stateDB := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
+
+			_, addrs, err := testutil.GeneratePrivKeyAddressPairs(1)
+			require.NoError(t, err)
+			addr := addrs[0]
+			ethAddr := common.BytesToAddress(addr)
+			require.NoError(t, keeper.SetAccount(ctx, ethAddr, statedb.Account{Balance: uint256.NewInt(5)}))
+			require.Equal(t, uint256.NewInt(5), stateDB.GetBalance(ethAddr))
+
+			blockedAddr := authtypes.NewModuleAddress(precisebanktypes.ModuleName)
+			bankKeeper := cmnmocks.NewBankKeeper(t)
+			bankKeeper.On("BlockedAddr", mock.AnythingOfType("types.AccAddress")).Return(func(addr sdk.AccAddress) bool {
+				return addr.Equals(blockedAddr)
+			})
+			bh := cmn.NewBalanceHandlerFactory(bankKeeper).NewBalanceHandler()
+			bh.BeforeBalanceChange(ctx)
+
+			nativeBalance, err := uint256.FromDecimal(tc.expBalance)
+			require.NoError(t, err)
+			require.NoError(t, keeper.SetAccount(ctx, ethAddr, statedb.Account{Balance: nativeBalance}))
+			coins := sdk.NewCoins(sdk.NewInt64Coin(evmtypes.GetEVMCoinDenom(), 3))
+			ctx.EventManager().EmitEvents(sdk.Events{
+				banktypes.NewCoinSpentEvent(blockedAddr, coins),
+				banktypes.NewCoinReceivedEvent(blockedAddr, coins),
+				precisebanktypes.NewEventFractionalBalanceChange(blockedAddr, sdkmath.ZeroInt(), sdkmath.NewInt(3)),
+				sdk.NewEvent(sdk.EventTypeMessage),
+				precisebanktypes.NewEventFractionalBalanceChange(addr, sdkmath.NewInt(5), sdkmath.NewInt(5+tc.delta)),
+			})
+
+			for pass := 0; pass < 2; pass++ {
+				require.NoError(t, bh.AfterBalanceChange(ctx, stateDB))
+				require.Equal(t, tc.expBalance, stateDB.GetBalance(ethAddr).String())
+				require.True(t, stateDB.GetBalance(common.BytesToAddress(blockedAddr)).IsZero())
+				for eventIdx := range ctx.EventManager().Events() {
+					require.True(t, stateDB.IsEventProcessed(eventIdx), "event %d must be consumed", eventIdx)
+				}
+			}
+		})
+	}
 }
 
 func TestAfterBalanceChangeErrors(t *testing.T) {

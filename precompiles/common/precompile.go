@@ -63,22 +63,8 @@ func (p Precompile) runNativeAction(evm *vm.EVM, contract *vm.Contract, action N
 		return nil, errors.New(ErrNotRunInEvm)
 	}
 
-	// get the stateDB cache ctx
-	ctx, err := stateDB.GetCacheContext()
+	ctx, err := stateDB.BeginNativeAction()
 	if err != nil {
-		return nil, err
-	}
-
-	// take a snapshot of the current state before any changes
-	// to be able to revert the changes
-	snapshot := stateDB.MultiStoreSnapshot()
-
-	// add precompileCall entry on the stateDB journal
-	// this allows to revert the changes within an evm tx
-	if err := stateDB.AddPrecompileFn(snapshot); err != nil {
-		// the rejected call has no journal entry to revert this snapshot later,
-		// so drop it now to avoid leaking a cache layer until the tx commits
-		stateDB.RevertMultiStore(snapshot)
 		return nil, err
 	}
 
@@ -88,18 +74,14 @@ func (p Precompile) runNativeAction(evm *vm.EVM, contract *vm.Contract, action N
 		return nil, err
 	}
 
-	initialGas := ctx.GasMeter().GasConsumed()
-
-	// set the default SDK gas configuration to track gas usage
-	// we are changing the gas meter type, so it panics gracefully when out of gas
+	// This frame has its own remaining EVM allowance. The incoming SDK meter
+	// may contain an enclosing native action's consumed gas; copying that
+	// baseline would spend the child's allowance a second time.
 	ctx = ctx.WithGasMeter(storetypes.NewGasMeter(contract.Gas)).
 		WithKVGasConfig(p.KvGasConfig).
 		WithTransientKVGasConfig(p.TransientKVGasConfig)
 
-	defer HandleGasError(ctx, contract, initialGas, &err)()
-
-	// we need to consume the gas that was already used by the EVM
-	ctx.GasMeter().ConsumeGas(initialGas, "creating a new gas meter")
+	defer HandleGasError(ctx, contract, 0, &err)()
 
 	var balanceHandler *BalanceHandler
 	if p.BalanceHandlerFactory != nil {
@@ -111,27 +93,20 @@ func (p Precompile) runNativeAction(evm *vm.EVM, contract *vm.Contract, action N
 	}
 
 	bz, err = action(ctx)
+	if err == nil && balanceHandler != nil {
+		err = balanceHandler.AfterBalanceChange(ctx, stateDB)
+		if err != nil {
+			bz = nil
+		}
+	}
 
-	// charge the gas consumed by the native action on every exit path, so that
-	// a failing action cannot hand its unused gas back to the caller after
-	// performing arbitrary work (e.g. nested EVM calls).
-	cost := ctx.GasMeter().GasConsumed() - initialGas
-
+	// Debit all metered work, including reconciliation, even on an error.
+	cost := ctx.GasMeter().GasConsumed()
 	if !contract.UseGas(cost, nil, tracing.GasChangeCallPrecompiledContract) {
 		return nil, vm.ErrOutOfGas
 	}
 
-	if err != nil {
-		return bz, err
-	}
-
-	if balanceHandler != nil {
-		if err := balanceHandler.AfterBalanceChange(ctx, stateDB); err != nil {
-			return nil, err
-		}
-	}
-
-	return bz, nil
+	return bz, err
 }
 
 // SetupABI runs the initial setup required to run a transaction or a query.

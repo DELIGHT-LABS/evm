@@ -9,8 +9,14 @@
 ### IMPROVEMENTS
 
 ### FEATURES
+- [\#1181](https://github.com/cosmos/evm/pull/1181) Support state overrides in `debug_traceCall`.
 
 ### BUG FIXES
+- [\#1272](https://github.com/cosmos/evm/pull/1272) Return `null` from `eth_getTransactionReceipt` for unmined txs instead of retrying for up to ~51s, past `json-rpc.http-timeout`.
+- [\#732](https://github.com/cosmos/evm/pull/732) Fix mempool state-read races in integration tests.
+- [\#992](https://github.com/cosmos/evm/pull/992) Respect the provided `gasCap` in `CallEVMWithData` instead of always using the default cap.
+- Sync upstream `release/v0.6.x` through `71c78b507`, including IBC v2 conversion acknowledgements, StateDB balance guards, atomic commits, and balance event amount handling.
+
 - [GHSA-g4j8-fp3x-266f](https://github.com/cosmos/evm/security/advisories/GHSA-g4j8-fp3x-266f) (state-breaking) Charge the gas used by a failed EVM call in the IBC callbacks keeper to the callback gas meter, so a callback that runs out of gas on a relay with less than its commit gas limit reverts the acknowledgement or timeout tx for retry instead of completing with the callback skipped.
 - [GHSA-qcm4-6mc8-8gwc](https://github.com/cosmos/evm/security/advisories/GHSA-qcm4-6mc8-8gwc) (state-breaking) Charge the SDK gas consumed by a stateful precompile's native action even when the action fails, so a reverting precompile call (for example an ICS20 transfer whose ERC20 conversion runs nested EVM calls) can no longer return its unused gas to the caller after doing unpaid work. Share the precompile call limit between a top-level StateDB and every StateDB nested in its precompile calls.
 - [GHSA-r4w8-cwq3-38v3](https://github.com/cosmos/evm/security/advisories/GHSA-r4w8-cwq3-38v3) (state-breaking) Require gov precompile `submitProposal` messages to be in the codec's canonical JSON form, rejecting messages that set more than one member of a protobuf oneof and could be decoded differently across validators.

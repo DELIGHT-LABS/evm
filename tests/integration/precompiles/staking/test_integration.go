@@ -2211,7 +2211,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 
 						txArgs.To = &contractTwoAddr
 
-						reverReasonCheck := execRevertedCheck.WithErrContains(
+						revertReasonCheck := execRevertedCheck.WithErrContains(
 							errorsmod.Wrapf(
 								sdkerrors.ErrUnauthorized, "%s is not allowed to receive funds", bondedTokensPoolAccAddr.String(),
 							).Error(),
@@ -2221,7 +2221,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 							s.keyring.GetPrivKey(0),
 							txArgs,
 							args,
-							reverReasonCheck,
+							revertReasonCheck,
 						)
 						Expect(err).To(BeNil(), "error while calling the smart contract: %v", err)
 						Expect(s.network.NextBlock()).To(BeNil())
@@ -2257,7 +2257,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 								txArgs.Amount = tc.msgAmt
 							}
 
-							reverReasonCheck := execRevertedCheck.WithErrContains(
+							revertReasonCheck := execRevertedCheck.WithErrContains(
 								errorsmod.Wrapf(
 									sdkerrors.ErrUnauthorized, "%s is not allowed to receive funds", bondedTokensPoolAccAddr.String(),
 								).Error(),
@@ -2267,7 +2267,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 								s.keyring.GetPrivKey(0),
 								txArgs,
 								args,
-								reverReasonCheck,
+								revertReasonCheck,
 							)
 							Expect(err).To(BeNil(), "error while calling the smart contract: %v", err)
 							Expect(s.network.NextBlock()).To(BeNil())
@@ -2302,14 +2302,14 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 						nonExistingVal.String(),
 					}
 
-					reverReasonCheck := execRevertedCheck.WithErrContains(
+					revertReasonCheck := execRevertedCheck.WithErrContains(
 						stakingtypes.ErrNoValidatorFound.Error(),
 					)
 
 					_, _, err = s.factory.CallContractAndCheckLogs(
 						delegator.Priv,
 						txArgs, callArgs,
-						reverReasonCheck,
+						revertReasonCheck,
 					)
 					Expect(err).To(BeNil(), "error while calling the smart contract: %v", err)
 					Expect(s.network.NextBlock()).To(BeNil())

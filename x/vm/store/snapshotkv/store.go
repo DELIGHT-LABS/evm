@@ -5,7 +5,6 @@ import (
 
 	"github.com/cosmos/evm/x/vm/store/types"
 
-	"cosmossdk.io/store/cachekv"
 	storetypes "cosmossdk.io/store/types"
 )
 
@@ -53,7 +52,7 @@ func (cs *Store) Commit() {
 // Snapshot pushes a new cached store to the stack,
 // and returns the index of it.
 func (cs *Store) Snapshot() int {
-	cs.cacheStores = append(cs.cacheStores, cachekv.NewStore(cs.CurrentStore()))
+	cs.cacheStores = append(cs.cacheStores, NewCache(cs.CurrentStore()))
 	return len(cs.cacheStores) - 1
 }
 

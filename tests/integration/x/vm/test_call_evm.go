@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -78,18 +79,16 @@ func (s *KeeperTestSuite) TestCallEVMWithData() {
 	erc20 := contracts.ERC20MinterBurnerDecimalsContract.ABI
 	wcosmosEVMContract := common.HexToAddress(testconstants.WEVMOSContractMainnet)
 
-	// Deployments run from a dedicated EOA rather than a module account.
-	// It also fails in practice: contract creation bumps the sender's nonce,
-	// SetAccount writes nonce and balance together, and the EVM commit path may
-	// not write a module account's balance.
+	// Deployments use a dedicated EOA because contract creation increments the
+	// sender's nonce and the EVM commit path must not write a module account's
+	// balance.
 	deployer := common.BytesToAddress([]byte("vm-test-deployer"))
-	// The sender's sequence is read before the message runs, so the account has to exist.
 	ensureDeployer := func() {
 		ctx := s.Network.GetContext()
-		ak := s.Network.App.GetAccountKeeper()
-		accAddr := sdk.AccAddress(deployer.Bytes())
-		if ak.GetAccount(ctx, accAddr) == nil {
-			ak.SetAccount(ctx, ak.NewAccountWithAddress(ctx, accAddr))
+		accountKeeper := s.Network.App.GetAccountKeeper()
+		deployerAddr := sdk.AccAddress(deployer.Bytes())
+		if accountKeeper.GetAccount(ctx, deployerAddr) == nil {
+			accountKeeper.SetAccount(ctx, accountKeeper.NewAccountWithAddress(ctx, deployerAddr))
 		}
 	}
 
@@ -99,6 +98,7 @@ func (s *KeeperTestSuite) TestCallEVMWithData() {
 		malleate func() []byte
 		deploy   bool
 		useNilDB bool
+		gasCap   *big.Int
 		expPass  bool
 		expError string
 	}{
@@ -125,6 +125,34 @@ func (s *KeeperTestSuite) TestCallEVMWithData() {
 			},
 			deploy:   false,
 			useNilDB: false,
+			expPass:  true,
+			expError: "",
+		},
+		{
+			name: "fail with small gas cap",
+			from: types.ModuleAddress,
+			malleate: func() []byte {
+				account := utiltx.GenerateAddress()
+				data, _ := erc20.Pack("balanceOf", account)
+				return data
+			},
+			deploy:   false,
+			useNilDB: false,
+			gasCap:   big.NewInt(1),
+			expPass:  false,
+			expError: "",
+		},
+		{
+			name: "pass with zero gas cap",
+			from: types.ModuleAddress,
+			malleate: func() []byte {
+				account := utiltx.GenerateAddress()
+				data, _ := erc20.Pack("balanceOf", account)
+				return data
+			},
+			deploy:   false,
+			useNilDB: false,
+			gasCap:   big.NewInt(0),
 			expPass:  true,
 			expError: "",
 		},
@@ -226,9 +254,9 @@ func (s *KeeperTestSuite) TestCallEVMWithData() {
 			}
 
 			if tc.deploy {
-				res, err = s.Network.App.GetEVMKeeper().CallEVMWithData(s.Network.GetContext(), stateDB, tc.from, nil, data, true, false, nil)
+				res, err = s.Network.App.GetEVMKeeper().CallEVMWithData(s.Network.GetContext(), stateDB, tc.from, nil, data, true, false, tc.gasCap)
 			} else {
-				res, err = s.Network.App.GetEVMKeeper().CallEVMWithData(s.Network.GetContext(), stateDB, tc.from, &wcosmosEVMContract, data, false, false, nil)
+				res, err = s.Network.App.GetEVMKeeper().CallEVMWithData(s.Network.GetContext(), stateDB, tc.from, &wcosmosEVMContract, data, false, false, tc.gasCap)
 			}
 
 			if tc.expPass {
@@ -245,32 +273,53 @@ func (s *KeeperTestSuite) TestCallEVMWithData() {
 }
 
 func (s *KeeperTestSuite) TestCallEVMWithDataGasBoundedByTxGasMeter() {
-	s.SetupTest() // reset
-
-	deployer := common.BytesToAddress([]byte("vm-test-deployer"))
-	ctx := s.Network.GetContext()
-	ak := s.Network.App.GetAccountKeeper()
-	accAddr := sdk.AccAddress(deployer.Bytes())
-	if ak.GetAccount(ctx, accAddr) == nil {
-		ak.SetAccount(ctx, ak.NewAccountWithAddress(ctx, accAddr))
+	testCases := []struct {
+		name   string
+		txGas  uint64
+		gasCap *big.Int
+	}{
+		{
+			name:  "no caller gas cap",
+			txGas: 100_000,
+		},
+		{
+			name:   "transaction gas below caller gas cap",
+			txGas:  100_000,
+			gasCap: big.NewInt(1_000_000),
+		},
+		{
+			name:   "caller gas cap below transaction gas",
+			txGas:  1_000_000,
+			gasCap: big.NewInt(100_000),
+		},
 	}
 
-	ctorArgs, err := contracts.ERC20MinterBurnerDecimalsContract.ABI.Pack("", "test", "test", uint8(18))
-	s.Require().NoError(err)
-	data := append(contracts.ERC20MinterBurnerDecimalsContract.Bin, ctorArgs...) //nolint:gocritic
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.SetupTest() // reset
 
-	// The tx's gas meter holds far less gas than deploying this contract
-	// requires, so the bounded internal call must fail the intrinsic gas
-	// check instead of executing the deployment with the default gas cap.
-	gasMeter := storetypes.NewGasMeter(100_000)
-	txCtx := ctx.WithGasMeter(gasMeter)
-	stateDB := statedb.New(txCtx, s.Network.App.GetEVMKeeper(), statedb.NewEmptyTxConfig())
+			deployer := common.BytesToAddress([]byte("vm-test-deployer"))
+			ctx := s.Network.GetContext()
+			ak := s.Network.App.GetAccountKeeper()
+			accAddr := sdk.AccAddress(deployer.Bytes())
+			if ak.GetAccount(ctx, accAddr) == nil {
+				ak.SetAccount(ctx, ak.NewAccountWithAddress(ctx, accAddr))
+			}
 
-	_, err = s.Network.App.GetEVMKeeper().CallEVMWithData(txCtx, stateDB, deployer, nil, data, true, false, nil)
-	s.Require().Error(err)
-	s.Require().Contains(err.Error(), "intrinsic gas")
+			ctorArgs, err := contracts.ERC20MinterBurnerDecimalsContract.ABI.Pack("", "test", "test", uint8(18))
+			s.Require().NoError(err)
+			data := append(contracts.ERC20MinterBurnerDecimalsContract.Bin, ctorArgs...) //nolint:gocritic
 
-	// The tx gas meter is never exceeded, i.e. the EVM was not able to
-	// perform more gas than the tx paid for.
-	s.Require().False(gasMeter.IsPastLimit())
+			// The smaller gas limit cannot cover the deployment's intrinsic gas.
+			gasMeter := storetypes.NewGasMeter(tc.txGas)
+			txCtx := ctx.WithGasMeter(gasMeter)
+			stateDB := statedb.New(txCtx, s.Network.App.GetEVMKeeper(), statedb.NewEmptyTxConfig())
+
+			_, err = s.Network.App.GetEVMKeeper().CallEVMWithData(txCtx, stateDB, deployer, nil, data, true, false, tc.gasCap)
+			s.Require().Error(err)
+			s.Require().Contains(err.Error(), "intrinsic gas")
+
+			s.Require().False(gasMeter.IsPastLimit())
+		})
+	}
 }

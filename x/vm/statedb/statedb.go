@@ -239,11 +239,14 @@ func (s *StateDB) cache() error {
 	// Create and set snapshot store to stateDB
 	snapshotStore := snapshotmulti.NewStore(cms, storeKeys)
 	s.snapshotter = snapshotStore
-	s.cacheCtx = s.cacheCtx.WithMultiStore(snapshotStore)
+	s.cacheCtx = s.cacheCtx.WithMultiStore(&nativeCacheView{
+		nativeCacheStore: snapshotStore,
+		root:             true,
+	})
 	s.writeCache = func() {
 		eventsToEmit := s.cacheCtx.EventManager().Events()
 		s.ctx.EventManager().EmitEvents(eventsToEmit)
-		s.cacheCtx.MultiStore().(storetypes.CacheMultiStore).Write()
+		snapshotStore.Write()
 	}
 
 	return nil
@@ -405,12 +408,28 @@ func (s *StateDB) getStateObject(addr common.Address) *stateObject {
 		return obj
 	}
 	// If no live objects are available, load it from keeper
-	account := s.keeper.GetAccount(s.ctx, addr)
+	// Select the live native store without also charging EVM account reads
+	// to an enclosing SDK call's meter. EVM opcode gas already accounts for
+	// these reads; explicit native reconciliation uses its own metered ctx.
+	mutableNativeView := s.writeCache != nil
+	ctx := s.ctx
+	if mutableNativeView {
+		ctx = s.cacheCtx.
+			WithGasMeter(s.ctx.GasMeter()).
+			WithKVGasConfig(s.ctx.KVGasConfig()).
+			WithTransientKVGasConfig(s.ctx.TransientKVGasConfig())
+	}
+	account := s.keeper.GetAccount(ctx, addr)
 	if account == nil {
 		return nil
 	}
 	// Insert into the live set
 	obj := newObject(s, addr, *account)
+	// Original-context reads retain ordinary immutable EVM memoization.
+	// Reads from a native working view must disappear with that view's undo.
+	if mutableNativeView {
+		s.journal.append(cacheObjectChange{account: addr})
+	}
 	s.setStateObject(obj)
 	return obj
 }
@@ -429,7 +448,11 @@ func (s *StateDB) getOrNewStateObject(addr common.Address) *stateObject {
 func (s *StateDB) createObject(addr common.Address) (newobj, prev *stateObject) {
 	prev = s.getStateObject(addr)
 
-	newobj = newObject(s, addr, Account{})
+	account := Account{}
+	if prev != nil {
+		account.lockedBalance = prev.account.LockedBalanceSnapshot()
+	}
+	newobj = newObject(s, addr, account)
 	if prev == nil {
 		s.journal.append(createObjectChange{account: &addr})
 	} else {
@@ -489,24 +512,10 @@ func (s *StateDB) setStateObject(object *stateObject) {
 // with a snapshot of the multi-store and events previous
 // to the precompile call.
 func (s *StateDB) AddPrecompileFn(snapshot int) error {
-	// Capture events before the precompile call
-	prevEvents := s.cacheCtx.EventManager().Events()
-
-	// Reject before mutating the counter so that rejected calls cannot
-	// advance (and eventually wrap) it back into the accepted range.
-	if s.precompileScope.calls == nil {
-		s.precompileScope.calls = new(uint64)
+	if err := s.reservePrecompileCall(); err != nil {
+		return err
 	}
-	if *s.precompileScope.calls >= types.MaxPrecompileCalls {
-		return fmt.Errorf("max calls to precompiles (%d) reached", types.MaxPrecompileCalls)
-	}
-
-	s.journal.append(precompileCallChange{
-		snapshot:                snapshot,
-		prevEvents:              prevEvents,
-		prevProcessedEventCount: s.processedEventsCount,
-	})
-	*s.precompileScope.calls++
+	s.appendPrecompileCheckpoint(snapshot)
 	return nil
 }
 
@@ -795,13 +804,17 @@ func (s *StateDB) Commit() error {
 // This function is used before any precompile call to make sure the cacheCtx
 // is updated with the latest changes within the tx (StateDB's journal entries).
 func (s *StateDB) FlushToCacheCtx() error {
-	if err := s.commitWithCtx(s.cacheCtx); err != nil {
+	ctx, err := s.GetCacheContext()
+	if err != nil {
+		return err
+	}
+	if err := s.commitWithCtx(ctx); err != nil {
 		return err
 	}
 
 	// Set counter to event count - all flushed events (from mint/burn during commit) are now accounted for.
 	// This prevents the balance handler from re-adding already flushed events.
-	s.processedEventsCount = len(s.cacheCtx.EventManager().Events())
+	s.processedEventsCount = len(ctx.EventManager().Events())
 
 	return nil
 }
