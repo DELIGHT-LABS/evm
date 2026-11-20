@@ -76,5 +76,8 @@ jobs:
         with:
           version: stable
 
+      - name: Checkout system-test contracts dependency
+        run: git submodule update --init -- tests/systemtests/Counter/lib/forge-std
+
       - name: Run system tests
         run: make test-system

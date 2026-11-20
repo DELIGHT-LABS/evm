@@ -19,6 +19,6 @@ jobs:
         with:
           check-modified-files-only: "yes"
           use-quiet-mode: "yes"
-          base-branch: "main"
+          base-branch: ${{ github.base_ref }}
           config-file: "mlc_config.json"
         if: env.GIT_DIFF
