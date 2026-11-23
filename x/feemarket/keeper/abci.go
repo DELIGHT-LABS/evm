@@ -59,12 +59,12 @@ func (k *Keeper) EndBlock(ctx sdk.Context) error {
 	gasUsed := math.NewIntFromUint64(ctx.BlockGasMeter().GasConsumedToLimit())
 
 	if !gasWanted.IsInt64() {
-		k.Logger(ctx).Error("gas wanted exceeds MaxInt64, clamping", "gas_wanted", gasWanted)
+		k.Logger(ctx).Error("gas wanted exceeds MaxInt64, clamping", "gas_wanted", gasWanted.String())
 		gasWanted = math.NewInt(gomath.MaxInt64)
 	}
 
 	if !gasUsed.IsInt64() {
-		k.Logger(ctx).Error("gas used exceeds MaxInt64, clamping", "gas_used", gasUsed)
+		k.Logger(ctx).Error("gas used exceeds MaxInt64, clamping", "gas_used", gasUsed.String())
 		gasUsed = math.NewInt(gomath.MaxInt64)
 	}
 

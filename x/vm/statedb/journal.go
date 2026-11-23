@@ -23,6 +23,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
 
+	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
+
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -144,9 +146,14 @@ type (
 		slot    *common.Hash
 	}
 	precompileCallChange struct {
+		store                   vmstoretypes.Snapshotter
 		snapshot                int
+		events                  sdk.EventManagerI
 		prevEvents              sdk.Events
 		prevProcessedEventCount int
+	}
+	cacheObjectChange struct {
+		account common.Address
 	}
 	createContractChange struct {
 		account *common.Address
@@ -179,20 +186,22 @@ func (ch createContractChange) Dirtied() *common.Address {
 }
 
 func (pc precompileCallChange) Revert(s *StateDB) {
-	// rollback multi store from cache ctx to the previous
-	// state stored in the snapshot
-	s.RevertMultiStore(pc.snapshot)
-
-	// Restore events to the state before this precompile call
-	s.cacheCtx.EventManager().OverrideEvents(pc.prevEvents)
-
-	// Restore processed events counter
+	pc.store.RevertToSnapshot(pc.snapshot)
+	pc.events.OverrideEvents(pc.prevEvents)
 	s.processedEventsCount = pc.prevProcessedEventCount
 
 	// NOTE: the precompile calls counter is deliberately NOT restored,
 	// so reverted precompile calls still consume the call limit. Restoring
 	// it would let a contract issue an unbounded number of reverting
 	// precompile calls within a single transaction.
+}
+
+func (ch cacheObjectChange) Revert(s *StateDB) {
+	delete(s.stateObjects, ch.account)
+}
+
+func (ch cacheObjectChange) Dirtied() *common.Address {
+	return nil
 }
 
 func (pc precompileCallChange) Dirtied() *common.Address {

@@ -134,6 +134,8 @@ func (s *IntegrationTestSuite) TestMempoolInsert() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			// Clean up the previous subtest before replacing the test network.
+			s.TearDownTest()
 			// Reset test setup to ensure clean state
 			s.SetupTest()
 
@@ -220,6 +222,8 @@ func (s *IntegrationTestSuite) TestMempoolRemove() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			// Clean up the previous subtest before replacing the test network.
+			s.TearDownTest()
 			// Reset test setup to ensure clean state
 			s.SetupTest()
 
@@ -251,7 +255,6 @@ func (s *IntegrationTestSuite) TestMempoolRemove() {
 // TestMempoolRemoveKeepsSenderNoncesPending tests that removing a still valid EVM
 // transaction leaves it and the sender's later-nonce transactions pending.
 func (s *IntegrationTestSuite) TestMempoolRemoveKeepsSenderNoncesPending() {
-	s.SetupTest()
 	evmMempool := s.network.App.GetMempool()
 	senderKey := s.keyring.GetKey(0)
 	firstTx := s.createEVMValueTransferTx(senderKey, 0, big.NewInt(1000000000))
@@ -321,6 +324,8 @@ func (s *IntegrationTestSuite) TestMempoolSelect() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			// Clean up the previous subtest before replacing the test network.
+			s.TearDownTest()
 			// Reset test setup to ensure clean state
 			s.SetupTest()
 
@@ -436,6 +441,8 @@ func (s *IntegrationTestSuite) TestMempoolIterator() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			// Clean up the previous subtest before replacing the test network.
+			s.TearDownTest()
 			// Reset test setup to ensure clean state
 			s.SetupTest()
 
@@ -822,6 +829,8 @@ func (s *IntegrationTestSuite) TestTransactionOrdering() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			// Clean up the previous subtest before replacing the test network.
+			s.TearDownTest()
 			// Reset test setup to ensure clean state
 			s.SetupTest()
 

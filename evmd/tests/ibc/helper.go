@@ -54,12 +54,15 @@ func SetupNativeErc20(t *testing.T, chain *evmibctesting.TestChain, senderAcc ev
 	evmCtx := chain.GetContext()
 	evmApp := chain.App.(evm.EvmApp)
 
-	// Deploy new ERC20 contract with default metadata.
-	// The deployer is a dedicated EOA.
+	// Deploy from a dedicated EOA. Contract creation increments the sender's
+	// nonce, and the EVM commit path must not write a module account's balance.
 	deployer := common.BytesToAddress([]byte("erc20-test-deployer"))
 	deployerAccAddr := sdk.AccAddress(deployer.Bytes())
 	if evmApp.GetAccountKeeper().GetAccount(evmCtx, deployerAccAddr) == nil {
-		evmApp.GetAccountKeeper().SetAccount(evmCtx, evmApp.GetAccountKeeper().NewAccountWithAddress(evmCtx, deployerAccAddr))
+		evmApp.GetAccountKeeper().SetAccount(
+			evmCtx,
+			evmApp.GetAccountKeeper().NewAccountWithAddress(evmCtx, deployerAccAddr),
+		)
 	}
 
 	stateDB := statedb.New(evmCtx, evmApp.GetEVMKeeper(), statedb.NewEmptyTxConfig())
