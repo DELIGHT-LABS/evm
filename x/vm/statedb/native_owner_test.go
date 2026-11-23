@@ -3,12 +3,9 @@ package statedb
 import (
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cosmos/evm/x/vm/store/snapshotmulti"
-	"github.com/cosmos/evm/x/vm/types"
 
 	"cosmossdk.io/store/cachekv"
 	storetypes "cosmossdk.io/store/types"
@@ -58,26 +55,4 @@ func TestPrecompileRollbackUsesCheckpointOwner(t *testing.T) {
 	require.Empty(t, child.EventManager().Events())
 	require.Equal(t, []byte("kept"), parent.KVStore(key).Get([]byte("parent")))
 	require.Equal(t, sdk.Events{sdk.NewEvent("parent")}, parent.EventManager().Events())
-}
-
-func TestNativeRollbackChecksCoverageBeforeUndoingMemory(t *testing.T) {
-	// Given an invalid retained revision inside an already published scope.
-	address := common.HexToAddress("0x91")
-	db := &StateDB{journal: newJournal(), stateObjects: make(map[common.Address]*stateObject)}
-	db.stateObjects[address] = newObject(db, address, Account{Balance: uint256.NewInt(9)})
-	root := &nativeCheckpoint{active: true, journalIndex: 0}
-	published := &NativeScope{state: nativeScopePublished, cover: root}
-	child := &nativeCheckpoint{active: true, journalIndex: 1, scope: published}
-	db.journal.append(precompileCallChange{checkpoint: root})
-	db.journal.append(precompileCallChange{checkpoint: child})
-	db.journal.append(balanceChange{account: &address, prev: uint256.NewInt(1)})
-	db.validRevisions = []revision{{id: 0, journalIndex: 1}}
-
-	// When its rollback cannot reach the checkpoint covering the native merge.
-	require.PanicsWithValue(t, types.ErrNativeScopeCoverage, func() { db.RevertToSnapshot(0) })
-
-	// Then no later memory entry was undone before detecting the bad coverage.
-	require.Equal(t, uint256.NewInt(9), db.stateObjects[address].Balance())
-	require.Len(t, db.journal.entries, 3)
-	require.True(t, child.active)
 }

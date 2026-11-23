@@ -84,7 +84,6 @@ func TestRunNativeActionSnapshot(t *testing.T) {
 		nested       bool
 		openCache    bool
 		recoverInner bool
-		scoped       bool
 		spentParent  bool
 	}{
 		{name: "successful child commits nested SDK caches"},
@@ -97,11 +96,7 @@ func TestRunNativeActionSnapshot(t *testing.T) {
 		{name: "child REVERT discards open SDK cache and nested precompile", nested: true, openCache: true, childRevert: true},
 		{name: "open SDK cache survives reverted nested precompile", nested: true, openCache: true, nativeError: true, recoverInner: true},
 		{name: "open SDK cache survives out of gas nested precompile", nested: true, openCache: true, outOfGas: true, recoverInner: true},
-		{name: "native scope exposes an open SDK branch to EVM reentry", nested: true, openCache: true, scoped: true},
-		{name: "outer EVM REVERT removes written native scopes", nested: true, openCache: true, scoped: true, childRevert: true},
-		{name: "native scope continues after callback REVERT", nested: true, openCache: true, scoped: true, nativeError: true, recoverInner: true},
-		{name: "native scope continues after callback out of gas", nested: true, openCache: true, scoped: true, outOfGas: true, recoverInner: true},
-		{name: "child gas budget excludes spent parent SDK gas", nested: true, openCache: true, scoped: true, spentParent: true},
+		{name: "child gas budget excludes spent parent SDK gas", nested: true, openCache: true, spentParent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := storetypes.NewKVStoreKey("native")
@@ -132,10 +127,6 @@ func TestRunNativeActionSnapshot(t *testing.T) {
 			}
 			leaf := &snapshotPrecompile{Precompile: cmn.Precompile{ContractAddress: leafAddr}}
 			leaf.action = func(_ *vm.EVM, contract *vm.Contract, nativeCtx sdk.Context) ([]byte, error) {
-				if tc.scoped {
-					require.Equal(t, []byte("child"), nativeCtx.KVStore(key).Get([]byte("nested")),
-						"callback must see the unmerged SDK branch")
-				}
 				writeNative(nativeCtx, func(c sdk.Context) {
 					c.KVStore(key).Set([]byte("escrow"), []byte("40"))
 					c.KVStore(key).Delete([]byte("balance"))
@@ -164,18 +155,11 @@ func TestRunNativeActionSnapshot(t *testing.T) {
 					nativeCtx.GasMeter().ConsumeGas(60_000, "earlier parent SDK work")
 				}
 				var writeOpenCache func()
-				var scope *statedb.NativeScope
 				if tc.openCache {
 					first, writeFirst := nativeCtx.CacheContext()
 					second, writeSecond := first.CacheContext()
 					second.KVStore(key).Set([]byte("nested"), []byte("child"))
 					second.EventManager().EmitEvent(sdk.NewEvent("nested"))
-					if tc.scoped {
-						var err error
-						_, scope, err = db.NewNativeScope(second)
-						require.NoError(t, err)
-						defer scope.Rollback()
-					}
 					writeOpenCache = func() {
 						writeSecond()
 						writeFirst()
@@ -196,9 +180,6 @@ func TestRunNativeActionSnapshot(t *testing.T) {
 					require.NoError(t, err, "the child's actual native work fits its own gas allowance")
 					require.Equal(t, parentGas, nativeCtx.GasMeter().GasConsumed(),
 						"child execution must not reset or consume the parent's SDK meter")
-				}
-				if scope != nil && (err == nil || tc.recoverInner) {
-					require.NoError(t, scope.Write())
 				}
 				if writeOpenCache != nil {
 					writeOpenCache()
@@ -322,12 +303,12 @@ func TestRunNativeActionSnapshot(t *testing.T) {
 				assert.Equal(t, []byte("child"), ctx.KVStore(key).Get([]byte("receipt")))
 				if tc.nested {
 					assert.Equal(t, []byte("child"), ctx.KVStore(key).Get([]byte("nested")))
-					if !tc.openCache || tc.scoped {
+					if !tc.openCache {
 						wantEvents = append(wantEvents, "nested")
 					}
 				}
 				wantEvents = append(wantEvents, "child")
-				if tc.openCache && !tc.scoped {
+				if tc.openCache {
 					wantEvents = append(wantEvents, "nested")
 				}
 			}

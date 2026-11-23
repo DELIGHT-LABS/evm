@@ -46,13 +46,8 @@ func (k Keeper) CallEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 	}
 
 	gasLimit := config.DefaultGasCap
-	if gasCap != nil && gasCap.Sign() > 0 {
-		if gasCap.BitLen() <= 64 {
-			provided := gasCap.Uint64()
-			if provided < gasLimit {
-				gasLimit = provided
-			}
-		}
+	if gasCap != nil && gasCap.Sign() > 0 && gasCap.BitLen() <= 64 {
+		gasLimit = min(gasLimit, gasCap.Uint64())
 	}
 
 	msg := core.Message{

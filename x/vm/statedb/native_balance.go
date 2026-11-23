@@ -17,11 +17,14 @@ import (
 // execution. Callers must first export pending EVM changes before giving control
 // to native code; importing before that export would overwrite EVM changes.
 // Events are not a balance ledger: forwarding them must not apply a delta twice.
-// With no addresses it reconciles every loaded object, as needed on SDK-to-EVM
-// reentry. Supplying addresses restricts work to those already-loaded objects;
-// cold objects read the live native view when first accessed.
+// Supplying addresses restricts work to those already-loaded objects; cold
+// objects read the live native view when first accessed.
 func (s *StateDB) ReconcileNativeBalances(ctx sdk.Context, only ...common.Address) error {
-	if ctx.MultiStore() != s.nativeContext().MultiStore() {
+	current := s.ctx
+	if s.writeCache != nil {
+		current = s.cacheCtx
+	}
+	if ctx.MultiStore() != current.MultiStore() {
 		return types.ErrNativeScopeContext
 	}
 	addresses := slices.Clone(only)

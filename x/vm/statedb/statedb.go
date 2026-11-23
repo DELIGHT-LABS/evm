@@ -54,10 +54,6 @@ type StateDB struct {
 	// snapshotter is used for snapshot creation and revert
 	// this snapshot is used for precompile call
 	snapshotter vmstoretypes.Snapshotter
-	// nativeScope selects the working context without changing the original
-	// storage context or the root cache used by final Commit.
-	nativeScope       *NativeScope
-	nativeActionDepth int
 
 	// Transient storage
 	transientStorage transientStorage
@@ -77,18 +73,36 @@ type StateDB struct {
 
 	// Per-transaction logs
 	logs []*ethtypes.Log
+	// Aggregate data size of the retained logs
+	logsDataSize int
+	// logLimitErr is set when a log is dropped because the per-transaction
+	// log limits were reached. It is never cleared.
+	logLimitErr error
 
 	// Per-transaction access list
 	accessList *accessList
 
-	// The count of calls to precompiles
-	precompileCallsCounter uint64
+	// The precompile call limit shared with the top-level StateDB and every
+	// StateDB nested in its precompile calls
+	precompileScope precompileCallScope
 
 	// processedEventsCount tracks how many events have been
 	// processed by BalanceHandler. Events are processed sequentially starting
 	// from index 0. Event counter tracks events to avoid having them reprocessed.
 	// On revert, this counter is rewound to the snapshot's event count.
 	processedEventsCount int
+}
+
+// precompileCallScopeKey is the sdk.Context value key of the
+// precompileCallScope of the StateDB that owns the context.
+type precompileCallScopeKey struct{}
+
+// precompileCallScope tracks the precompile calls of a top-level StateDB
+// and every StateDB nested in its precompile calls.
+type precompileCallScope struct {
+	// calls is the number of precompile calls, shared by the top-level
+	// StateDB and every StateDB nested in it.
+	calls *uint64
 }
 
 func (s *StateDB) CreateContract(address common.Address) {
@@ -155,7 +169,20 @@ func (s *StateDB) Finalise(deleteEmptyObjects bool) {
 
 // New creates a new state from a given trie.
 func New(ctx sdk.Context, keeper Keeper, txConfig TxConfig) *StateDB {
+	// A StateDB created from the context of another StateDB (e.g. by a
+	// precompile call) shares its precompile call counter, so the limit
+	// applies to a top-level StateDB and every StateDB nested in its precompile
+	// calls. A context that carries no scope starts a new top-level counter.
+	scope := precompileCallScope{calls: new(uint64)}
+	if ctx.Context() != nil {
+		if parent, ok := ctx.Value(precompileCallScopeKey{}).(precompileCallScope); ok {
+			scope = parent
+		}
+		ctx = ctx.WithValue(precompileCallScopeKey{}, scope)
+	}
+
 	return &StateDB{
+		precompileScope:      scope,
 		keeper:               keeper,
 		ctx:                  ctx,
 		stateObjects:         make(map[common.Address]*stateObject),
@@ -179,9 +206,6 @@ func (s *StateDB) GetContext() sdk.Context {
 
 // GetCacheContext returns the stateDB CacheContext.
 func (s *StateDB) GetCacheContext() (sdk.Context, error) {
-	if s.nativeScope != nil {
-		return s.nativeScope.ctx, nil
-	}
 	if s.writeCache == nil {
 		err := s.cache()
 		if err != nil {
@@ -194,11 +218,11 @@ func (s *StateDB) GetCacheContext() (sdk.Context, error) {
 // MultiStoreSnapshot snapshots stateDB CacheMultiStore
 // and returns snapshot index
 func (s *StateDB) MultiStoreSnapshot() int {
-	return s.nativeSnapshotter().Snapshot()
+	return s.snapshotter.Snapshot()
 }
 
 func (s *StateDB) RevertMultiStore(snapshot int) {
-	s.nativeSnapshotter().RevertToSnapshot(snapshot)
+	s.snapshotter.RevertToSnapshot(snapshot)
 }
 
 // cache creates the stateDB cache context
@@ -215,7 +239,7 @@ func (s *StateDB) cache() error {
 	// Create and set snapshot store to stateDB
 	snapshotStore := snapshotmulti.NewStore(cms, storeKeys)
 	s.snapshotter = snapshotStore
-	s.cacheCtx = s.cacheCtx.WithMultiStore(&nativeScopeStore{
+	s.cacheCtx = s.cacheCtx.WithMultiStore(&nativeCacheView{
 		nativeCacheStore: snapshotStore,
 		root:             true,
 	})
@@ -229,12 +253,33 @@ func (s *StateDB) cache() error {
 }
 
 // AddLog adds a log, called by evm.
+// Logs exceeding MaxLogsPerTx or MaxLogDataBytesPerTx are dropped and
+// LogLimitError reports the failure.
 func (s *StateDB) AddLog(log *ethtypes.Log) {
+	if s.logLimitErr != nil {
+		return
+	}
+	if len(s.logs) >= types.MaxLogsPerTx {
+		s.logLimitErr = fmt.Errorf("max number of logs per transaction (%d) exceeded", types.MaxLogsPerTx)
+		return
+	}
+	if len(log.Data) > types.MaxLogDataBytesPerTx-s.logsDataSize {
+		s.logLimitErr = fmt.Errorf("max log data size per transaction (%d bytes) exceeded", types.MaxLogDataBytesPerTx)
+		return
+	}
+
 	s.journal.append(addLogChange{})
 
 	log.TxIndex = s.txConfig.TxIndex
 	log.Index = s.txConfig.LogIndex + uint(len(s.logs))
 	s.logs = append(s.logs, log)
+	s.logsDataSize += len(log.Data)
+}
+
+// LogLimitError returns a non-nil error if a log was dropped because the
+// per-transaction log limits were reached.
+func (s *StateDB) LogLimitError() error {
+	return s.logLimitErr
 }
 
 // Logs returns the logs of current transaction.
@@ -369,7 +414,7 @@ func (s *StateDB) getStateObject(addr common.Address) *stateObject {
 	mutableNativeView := s.writeCache != nil
 	ctx := s.ctx
 	if mutableNativeView {
-		ctx = s.nativeContext().
+		ctx = s.cacheCtx.
 			WithGasMeter(s.ctx.GasMeter()).
 			WithKVGasConfig(s.ctx.KVGasConfig()).
 			WithTransientKVGasConfig(s.ctx.TransientKVGasConfig())
@@ -467,26 +512,28 @@ func (s *StateDB) setStateObject(object *stateObject) {
 // with a snapshot of the multi-store and events previous
 // to the precompile call.
 func (s *StateDB) AddPrecompileFn(snapshot int) error {
-	_, err := s.addPrecompileCheckpoint(snapshot)
-	return err
+	if err := s.reservePrecompileCall(); err != nil {
+		return err
+	}
+	s.appendPrecompileCheckpoint(snapshot)
+	return nil
 }
 
 // MarkEventProcessed records that the event at the given index
 // has been seen by BalanceHandler. Events must be marked sequentially.
 func (s *StateDB) MarkEventProcessed(idx int) {
-	processed := s.nativeProcessedEvents()
 	// Events must be processed sequentially - idx should equal current count
-	if idx != *processed {
+	if idx != s.processedEventsCount {
 		panic(fmt.Sprintf("balance events must be processed sequentially: expected %d, got %d",
-			*processed, idx))
+			s.processedEventsCount, idx))
 	}
-	*processed++
+	s.processedEventsCount++
 }
 
 // IsEventProcessed reports whether the event at idx has already been
 // seen by a previous AfterBalanceChange invocation.
 func (s *StateDB) IsEventProcessed(idx int) bool {
-	return idx < *s.nativeProcessedEvents()
+	return idx < s.processedEventsCount
 }
 
 // AddBalance adds amount to the account associated with addr.
@@ -722,7 +769,6 @@ func (s *StateDB) RevertToSnapshot(revid int) {
 		panic(fmt.Errorf("revision id %v cannot be reverted", revid))
 	}
 	snapshot := s.validRevisions[idx].journalIndex
-	s.validateNativeRollback(revid, snapshot)
 
 	// Replay the journal to undo changes and remove invalidated snapshots
 	// Event restoration is handled by precompileCallChange.Revert()
@@ -733,9 +779,6 @@ func (s *StateDB) RevertToSnapshot(revid int) {
 // Commit writes the dirty states to keeper.
 // The StateDB object should be discarded after being committed.
 func (s *StateDB) Commit() error {
-	if s.nativeScope != nil || s.nativeActionDepth != 0 {
-		return types.ErrNativeScopeOrder
-	}
 	// writeCache func will exist only when there's a call to a precompile.
 	// It applies all the store updates preformed by precompile calls.
 	if s.writeCache != nil {
@@ -771,7 +814,7 @@ func (s *StateDB) FlushToCacheCtx() error {
 
 	// Set counter to event count - all flushed events (from mint/burn during commit) are now accounted for.
 	// This prevents the balance handler from re-adding already flushed events.
-	*s.nativeProcessedEvents() = len(ctx.EventManager().Events())
+	s.processedEventsCount = len(ctx.EventManager().Events())
 
 	return nil
 }

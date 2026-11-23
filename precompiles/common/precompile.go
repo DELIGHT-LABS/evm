@@ -63,12 +63,10 @@ func (p Precompile) runNativeAction(evm *vm.EVM, contract *vm.Contract, action N
 		return nil, errors.New(ErrNotRunInEvm)
 	}
 
-	// Capture the active native owner before the action can create SDK caches.
-	ctx, end, err := stateDB.BeginNativeAction()
+	ctx, err := stateDB.BeginNativeAction()
 	if err != nil {
 		return nil, err
 	}
-	defer end()
 
 	// commit the current changes in the cache ctx
 	// to get the updated state for the precompile call
@@ -95,25 +93,20 @@ func (p Precompile) runNativeAction(evm *vm.EVM, contract *vm.Contract, action N
 	}
 
 	bz, err = action(ctx)
-	if err != nil {
-		return bz, err
-	}
-
-	if balanceHandler != nil {
+	if err == nil && balanceHandler != nil {
 		err = balanceHandler.AfterBalanceChange(ctx, stateDB)
+		if err != nil {
+			bz = nil
+		}
 	}
 
-	// Reconciliation reads native state too. Include them in the debit even
-	// when reconciliation fails after an otherwise successful native action.
+	// Debit all metered work, including reconciliation, even on an error.
 	cost := ctx.GasMeter().GasConsumed()
 	if !contract.UseGas(cost, nil, tracing.GasChangeCallPrecompiledContract) {
 		return nil, vm.ErrOutOfGas
 	}
-	if err != nil {
-		return nil, err
-	}
 
-	return bz, nil
+	return bz, err
 }
 
 // SetupABI runs the initial setup required to run a transaction or a query.
@@ -158,6 +151,12 @@ func SetupABI(
 	// if the method type is `function` continue looking for arguments
 	if method.Type == abi.Function {
 		argsBz := contract.Input[4:]
+		// reject inputs whose decoded representation would expand beyond the
+		// encoded size (e.g. repeated offsets aliasing one dynamic tail) before
+		// the decoder materializes it
+		if err := CheckABIInputSize(method.Inputs, argsBz); err != nil {
+			return nil, nil, err
+		}
 		args, err = method.Inputs.Unpack(argsBz)
 		if err != nil {
 			return nil, nil, err

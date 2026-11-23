@@ -22,6 +22,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
+
+	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
+
+	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 // JournalEntry is a modification entry in the state change journal that can be
@@ -142,7 +146,11 @@ type (
 		slot    *common.Hash
 	}
 	precompileCallChange struct {
-		checkpoint *nativeCheckpoint
+		store                   vmstoretypes.Snapshotter
+		snapshot                int
+		events                  sdk.EventManagerI
+		prevEvents              sdk.Events
+		prevProcessedEventCount int
 	}
 	cacheObjectChange struct {
 		account common.Address
@@ -178,7 +186,9 @@ func (ch createContractChange) Dirtied() *common.Address {
 }
 
 func (pc precompileCallChange) Revert(s *StateDB) {
-	pc.checkpoint.revert()
+	pc.store.RevertToSnapshot(pc.snapshot)
+	pc.events.OverrideEvents(pc.prevEvents)
+	s.processedEventsCount = pc.prevProcessedEventCount
 
 	// NOTE: the precompile calls counter is deliberately NOT restored,
 	// so reverted precompile calls still consume the call limit. Restoring
@@ -275,6 +285,7 @@ func (ch refundChange) Dirtied() *common.Address {
 }
 
 func (ch addLogChange) Revert(s *StateDB) {
+	s.logsDataSize -= len(s.logs[len(s.logs)-1].Data)
 	s.logs = s.logs[:len(s.logs)-1]
 }
 

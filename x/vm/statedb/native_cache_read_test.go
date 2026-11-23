@@ -9,21 +9,22 @@ import (
 	storetypes "cosmossdk.io/store/types"
 )
 
-func TestNativeScopeReadsIncomingCacheAfterRead(t *testing.T) {
-	for _, mode := range []string{"scope", "wrap", "nested_wrap", "trace"} {
+func TestNativeCacheReadsParentUpdatesAfterRead(t *testing.T) {
+	for _, mode := range []string{"child", "nested_child", "wrap", "nested_wrap", "trace"} {
 		t.Run(mode, func(t *testing.T) {
-			// Given a private scope and optional SDK KV caches above it.
-			db, ctx, keeper := newNativeScopeDB(t)
-			action, end, err := db.BeginNativeAction()
+			db, ctx, keeper := newNativeCacheDB(t)
+			action, err := db.BeginNativeAction()
 			require.NoError(t, err)
-			incoming, write := action.CacheContext()
-			k := []byte("balance")
-			incoming.KVStore(keeper.key).Set(k, []byte("40"))
-			native, scope, err := db.NewNativeScope(incoming)
-			require.NoError(t, err)
-			defer scope.Rollback()
-			kv := native.MultiStore().GetKVStore(keeper.key)
+			parent, writeParent := action.CacheContext()
+			key := []byte("balance")
+			parentKV := parent.KVStore(keeper.key)
+			parentKV.Set(key, []byte("40"))
+			child, _ := parent.CacheContext()
+			kv := child.MultiStore().GetKVStore(keeper.key)
 			switch mode {
+			case "nested_child":
+				nested, _ := child.CacheContext()
+				kv = nested.MultiStore().GetKVStore(keeper.key)
 			case "wrap":
 				kv = kv.CacheWrap().(storetypes.KVStore)
 			case "nested_wrap":
@@ -31,20 +32,18 @@ func TestNativeScopeReadsIncomingCacheAfterRead(t *testing.T) {
 			case "trace":
 				kv = kv.CacheWrapWithTrace(io.Discard, nil).(storetypes.KVStore)
 			}
-			require.Equal(t, []byte("40"), kv.Get(k))
+			require.Equal(t, []byte("40"), kv.Get(key))
 
-			// When the incoming SDK cache changes, untouched reads stay live.
-			incoming.KVStore(keeper.key).Set(k, []byte("20"))
-
-			// Then the private view observes it without publishing its caches.
-			require.Equal(t, []byte("20"), kv.Get(k))
-			require.True(t, kv.Has(k))
-			require.Nil(t, action.KVStore(keeper.key).Get(k))
-			scope.Rollback()
-			write()
-			end()
+			// Clean reads must follow parent changes without writing the child back.
+			parentKV.Delete(key)
+			require.False(t, kv.Has(key))
+			parentKV.Set(key, []byte("20"))
+			require.True(t, kv.Has(key))
+			require.Equal(t, []byte("20"), kv.Get(key))
+			require.Nil(t, action.KVStore(keeper.key).Get(key))
+			writeParent()
 			require.NoError(t, db.Commit())
-			require.Equal(t, []byte("20"), ctx.KVStore(keeper.key).Get(k))
+			require.Equal(t, []byte("20"), ctx.KVStore(keeper.key).Get(key))
 		})
 	}
 }
