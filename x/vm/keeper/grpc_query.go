@@ -87,7 +87,7 @@ func (k Keeper) CosmosAccount(c context.Context, req *types.QueryCosmosAccountRe
 
 	account := k.accountKeeper.GetAccount(ctx, cosmosAddr)
 	res := types.QueryCosmosAccountResponse{
-		CosmosAddress: account.GetAddress().String(),
+		CosmosAddress: cosmosAddr.String(),
 	}
 
 	if account != nil {
