@@ -6,17 +6,20 @@
 
 ### API-BREAKING
 
+- Remove the RIP-7212 `precompiles/p256` precompile, `crypto/secp256r1`, `StaticPrecompiles.WithP256Precompile` and `P256PrecompileAddress` in favour of go-ethereum's Osaka `P256VERIFY` precompile at the same address, and rename `StaticPrecompiles.WithPraguePrecompiles` to `WithOsakaPrecompiles`. Existing `0x100` entries in `ActiveStaticPrecompiles` remain valid and need no migration.
+
 ### IMPROVEMENTS
 
 ### FEATURES
 - [\#1181](https://github.com/cosmos/evm/pull/1181) Support state overrides in `debug_traceCall`.
 
 ### BUG FIXES
+- [GHSA-98f2-79f2-3p5p](https://github.com/cosmos/evm/security/advisories/GHSA-98f2-79f2-3p5p) Run the erc20 IBC error-ack/timeout reconversion of native ERC20 coins in a cached context, so a failed conversion leaves the refunded coins with the sender instead of escrowed in the erc20 module account. Cap and charge the reconversion gas on every path; propagate out-of-gas panics when the transaction's remaining gas is below the cap so an underfunded relay fails and can be retried.
+- [GHSA-792f-p698-4rg8](https://github.com/cosmos/evm/security/advisories/GHSA-792f-p698-4rg8) (state-breaking) Skip bank balance events with addresses that are not exactly 20 bytes when mirroring precompile balance changes into the EVM StateDB, preventing long Cosmos addresses from crediting or debiting the 20-byte account sharing their suffix.
+- [GHSA-vpqf-rvwx-h9gr](https://github.com/cosmos/evm/security/advisories/GHSA-vpqf-rvwx-h9gr) (state-breaking) Reject an Ethereum transaction unless its bytes equal the Cosmos transaction envelope rebuilt from its signed `MsgEthereumTx`, so unsigned envelope data (unknown fields, extra fee coins, tips, memos, or `unordered` and `timeout_timestamp` settings) cannot bypass block-byte accounting or alter signed gas and fee limits.
 - [\#1272](https://github.com/cosmos/evm/pull/1272) Return `null` from `eth_getTransactionReceipt` for unmined txs instead of retrying for up to ~51s, past `json-rpc.http-timeout`.
 - [\#732](https://github.com/cosmos/evm/pull/732) Fix mempool state-read races in integration tests.
 - [\#992](https://github.com/cosmos/evm/pull/992) Respect the provided `gasCap` in `CallEVMWithData` instead of always using the default cap.
-- Sync upstream `release/v0.6.x` through `71c78b507`, including IBC v2 conversion acknowledgements, StateDB balance guards, atomic commits, and balance event amount handling.
-
 - [GHSA-g4j8-fp3x-266f](https://github.com/cosmos/evm/security/advisories/GHSA-g4j8-fp3x-266f) (state-breaking) Charge the gas used by a failed EVM call in the IBC callbacks keeper to the callback gas meter, so a callback that runs out of gas on a relay with less than its commit gas limit reverts the acknowledgement or timeout tx for retry instead of completing with the callback skipped.
 - [GHSA-qcm4-6mc8-8gwc](https://github.com/cosmos/evm/security/advisories/GHSA-qcm4-6mc8-8gwc) (state-breaking) Charge the SDK gas consumed by a stateful precompile's native action even when the action fails, so a reverting precompile call (for example an ICS20 transfer whose ERC20 conversion runs nested EVM calls) can no longer return its unused gas to the caller after doing unpaid work. Share the precompile call limit between a top-level StateDB and every StateDB nested in its precompile calls.
 - [GHSA-r4w8-cwq3-38v3](https://github.com/cosmos/evm/security/advisories/GHSA-r4w8-cwq3-38v3) (state-breaking) Require gov precompile `submitProposal` messages to be in the codec's canonical JSON form, rejecting messages that set more than one member of a protobuf oneof and could be decoded differently across validators.
@@ -31,6 +34,8 @@
 - [GHSA-pqc8-5qh6-qxjg](https://github.com/cosmos/evm/security/advisories/GHSA-pqc8-5qh6-qxjg) Stop applying the StateDB gas refund counter to internal EVM calls (e.g. from precompiles, the ERC20 module, or other native modules).
 - [GHSA-wprr-wxv3-pj87](https://github.com/cosmos/evm/security/advisories/GHSA-wprr-wxv3-pj87) Cap `eth_getProof` at 1024 storage keys and honor request cancellation between storage proof queries, preventing unauthenticated memory-exhaustion of the node.
 - [GHSA-9mxw-68w9-5fxv](https://github.com/cosmos/evm/security/advisories/GHSA-9mxw-68w9-5fxv) (state-breaking) Reject EIP-712 payloads containing more than 32 messages before conversion, since the superlinear cost of converting large payloads lets a single default-size transaction burn minutes of CPU in signature verification.
+- (state-breaking) Use the Osaka precompile set: MODEXP enforces the EIP-7823 input bound and EIP-7883 pricing, and `P256VERIFY` (EIP-7951) is always available at `0x100` for 6900 gas, including after calls to other precompiles.
+- Apply the EIP-7825 transaction gas limit cap in mempool validation and `eth_estimateGas`.
 
 ## v0.6.5
 

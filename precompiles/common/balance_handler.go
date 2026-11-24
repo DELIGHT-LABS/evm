@@ -72,8 +72,8 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 			if err != nil {
 				return fmt.Errorf("failed to parse spender address from event %q: %w", banktypes.EventTypeCoinSpent, err)
 			}
-			if len(spenderAddr) != common.AddressLength || bh.bankKeeper.BlockedAddr(spenderAddr) {
-				// Bypass blocked addresses
+			spenderEVMAddr, ok := addressToEVM(spenderAddr)
+			if !ok || bh.bankKeeper.BlockedAddr(spenderAddr) {
 				continue
 			}
 
@@ -85,15 +85,15 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 				continue
 			}
 
-			addresses = append(addresses, common.BytesToAddress(spenderAddr.Bytes()))
+			addresses = append(addresses, spenderEVMAddr)
 
 		case banktypes.EventTypeCoinReceived:
 			receiverAddr, err := ParseAddress(event, banktypes.AttributeKeyReceiver)
 			if err != nil {
 				return fmt.Errorf("failed to parse receiver address from event %q: %w", banktypes.EventTypeCoinReceived, err)
 			}
-			if len(receiverAddr) != common.AddressLength || bh.bankKeeper.BlockedAddr(receiverAddr) {
-				// Bypass blocked addresses
+			receiverEVMAddr, ok := addressToEVM(receiverAddr)
+			if !ok || bh.bankKeeper.BlockedAddr(receiverAddr) {
 				continue
 			}
 
@@ -105,15 +105,15 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 				continue
 			}
 
-			addresses = append(addresses, common.BytesToAddress(receiverAddr.Bytes()))
+			addresses = append(addresses, receiverEVMAddr)
 
 		case precisebanktypes.EventTypeFractionalBalanceChange:
 			addr, err := ParseAddress(event, precisebanktypes.AttributeKeyAddress)
 			if err != nil {
 				return fmt.Errorf("failed to parse address from event %q: %w", precisebanktypes.EventTypeFractionalBalanceChange, err)
 			}
-			if len(addr) != common.AddressLength || bh.bankKeeper.BlockedAddr(addr) {
-				// Bypass blocked addresses
+			evmAddr, ok := addressToEVM(addr)
+			if !ok || bh.bankKeeper.BlockedAddr(addr) {
 				continue
 			}
 
@@ -128,7 +128,7 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 			if delta.Sign() == 0 {
 				continue
 			}
-			addresses = append(addresses, common.BytesToAddress(addr.Bytes()))
+			addresses = append(addresses, evmAddr)
 
 		default:
 			continue
