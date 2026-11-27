@@ -12,6 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cosmos/evm/x/vm/types"
+
+	errorsmod "cosmossdk.io/errors"
+
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
 
 type testCarrier struct {
@@ -31,6 +35,29 @@ type testJoinCarrier struct {
 func (c testJoinCarrier) Error() string      { return "join carrier" }
 func (c testJoinCarrier) RevertData() []byte { return c.data }
 func (c testJoinCarrier) Unwrap() []error    { return c.errs }
+
+func TestEstimateGasBudgetError(t *testing.T) {
+	cause := sdkerrors.ErrOutOfGas
+	marked := types.NewEstimateGasBudgetError(cause)
+	require.ErrorIs(t, marked, cause)
+	wantSpace, wantCode, _ := errorsmod.ABCIInfo(cause, false)
+	for _, err := range []error{marked, errorsmod.Wrap(marked, "observer")} {
+		space, code, _ := errorsmod.ABCIInfo(err, false)
+		require.Equal(t, wantSpace, space)
+		require.Equal(t, wantCode, code)
+		require.True(t, cause.Is(err))
+		require.ErrorIs(t, err, cause)
+		require.True(t, types.IsEstimateGasBudgetError(err))
+	}
+	require.Nil(t, types.NewEstimateGasBudgetError(nil))
+	require.True(t, types.IsEstimateGasBudgetError(fmt.Errorf("observer: %w", marked)))
+	require.False(t, types.IsEstimateGasBudgetError(cause))
+
+	storageErr := errors.New("storage unavailable")
+	require.False(t, types.IsEstimateGasBudgetError(errors.Join(marked, storageErr)))
+	require.False(t, types.IsEstimateGasBudgetError(types.NewEstimateGasBudgetError(errors.Join(cause, storageErr))))
+	require.False(t, types.IsEstimateGasBudgetError(types.NewEstimateGasBudgetError(types.NewRevertData([]byte{1}))))
+}
 
 func TestDomainRevertData(t *testing.T) {
 	data := []byte{0xde, 0xad, 0xbe, 0xef}

@@ -230,3 +230,33 @@ func DomainRevertData(err error) ([]byte, bool) {
 	}
 	return nil, false
 }
+
+type estimateGasBudgetError struct{ cause error }
+
+func (e *estimateGasBudgetError) Error() string { return e.cause.Error() }
+func (e *estimateGasBudgetError) Unwrap() error { return e.cause }
+func (e *estimateGasBudgetError) Cause() error  { return e.cause }
+
+// NewEstimateGasBudgetError marks work limited by the current transaction gas
+// candidate, not by an independent cap. It returns nil for a nil cause.
+func NewEstimateGasBudgetError(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &estimateGasBudgetError{cause: cause}
+}
+
+// IsEstimateGasBudgetError recognizes a marked cause through single-error
+// wrappers. A join anywhere in the chain may carry an independent failure.
+func IsEstimateGasBudgetError(err error) bool {
+	marked := false
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err.(type) {
+		case MultiErrorUnwrapper, RevertDataCarrier:
+			return false
+		case *estimateGasBudgetError:
+			marked = true
+		}
+	}
+	return marked
+}
