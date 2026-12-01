@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -68,6 +69,7 @@ type callPostProcessingHooks struct {
 	failure     error
 	gas         uint64
 	calls       []common.Hash
+	storageHook func(sdk.Context)
 }
 
 func (h *callPostProcessingHooks) PostTxProcessing(ctx sdk.Context, _ common.Address, _ core.Message, receipt *ethtypes.Receipt) error {
@@ -76,7 +78,11 @@ func (h *callPostProcessingHooks) PostTxProcessing(ctx sdk.Context, _ common.Add
 		return nil
 	}
 	h.calls = append(h.calls, h.keeper.GetState(ctx, h.target, common.Hash{}))
-	h.keeper.SetState(ctx, h.target, common.HexToHash("0x2"), common.HexToHash("0x7").Bytes())
+	if h.storageHook != nil {
+		h.storageHook(ctx)
+	} else {
+		h.keeper.SetState(ctx, h.target, common.HexToHash("0x2"), common.HexToHash("0x7").Bytes())
+	}
 	ctx.GasMeter().ConsumeGas(h.gas, "test post-processing")
 	return h.failure
 }
@@ -364,4 +370,278 @@ func TestCallRPCsPreservePostProcessingOutcome(t *testing.T) {
 		require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.HexToHash("0x2")), tc.name)
 	}
 
+	t.Run("prestate diff after EVM revert", func(t *testing.T) {
+		slot := common.HexToHash("0x2")
+		initial := common.HexToHash("0x3")
+		keeper.SetState(ctx, target, slot, initial.Bytes())
+		hooks.runOnRevert = true
+		// Read the hook's slot, write a different slot, then revert.
+		args := vmtypes.TransactionArgs{To: &target}
+		for _, tc := range []struct {
+			name    string
+			failure error
+			hookGas uint64
+			unread  bool
+		}{
+			{name: "successful hook"},
+			{name: "successful hook writes unread slot", unread: true},
+			{name: "rejected hook", failure: traceDenial{}},
+			{name: "out of gas hook", hookGas: 200000},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hooks.failure, hooks.gas, hooks.calls = tc.failure, tc.hookGas, nil
+				type account struct {
+					Storage map[common.Hash]common.Hash
+				}
+				var diff struct {
+					Pre  map[common.Address]account
+					Post map[common.Address]account
+				}
+				code := hexutil.Bytes(common.FromHex("0x60025450600160005560006000fd"))
+				if tc.unread {
+					// Write slot zero and revert without reading the hook's slot.
+					code = common.FromHex("0x600160005560006000fd")
+				}
+				config := map[string]any{
+					"tracer":         "prestateTracer",
+					"tracerConfig":   map[string]bool{"diffMode": true},
+					"stateOverrides": rpctypes.StateOverride{target: {Code: &code}},
+				}
+				require.NoError(t, client.Call(&diff, "debug_traceCall", args, height, config))
+				require.Equal(t, []common.Hash{{}}, hooks.calls, "the hook must see the reverted EVM write rolled back")
+				if tc.failure == nil && tc.hookGas == 0 {
+					require.Equal(t, map[common.Hash]common.Hash{slot: initial}, diff.Pre[target].Storage)
+					require.Equal(t, map[common.Hash]common.Hash{slot: common.HexToHash("0x7")}, diff.Post[target].Storage)
+				} else {
+					require.Empty(t, diff.Pre[target].Storage)
+					require.Empty(t, diff.Post[target].Storage)
+				}
+				require.Equal(t, initial, keeper.GetState(ctx, target, slot))
+				require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.Hash{}))
+			})
+		}
+	})
+
+	t.Run("prestate diff excludes override-only changes", func(t *testing.T) {
+		hooks.failure, hooks.gas, hooks.calls = nil, 0, nil
+		code := hexutil.Bytes(common.FromHex("0x6000545000")) // Read slot zero, then stop.
+		overriddenStorage := map[common.Hash]common.Hash{{}: common.HexToHash("0x9")}
+		args := vmtypes.TransactionArgs{To: &target}
+		config := map[string]any{
+			"tracer":       "prestateTracer",
+			"tracerConfig": map[string]bool{"diffMode": true},
+			"stateOverrides": rpctypes.StateOverride{
+				target: {Code: &code, StateDiff: &overriddenStorage},
+			},
+		}
+		type account struct {
+			Code    hexutil.Bytes
+			Storage map[common.Hash]common.Hash
+		}
+		var diff struct {
+			Pre  map[common.Address]account
+			Post map[common.Address]account
+		}
+		require.NoError(t, client.Call(&diff, "debug_traceCall", args, height, config))
+		require.Equal(t, map[common.Hash]common.Hash{common.HexToHash("0x2"): common.HexToHash("0x7")}, diff.Post[target].Storage)
+		require.NotContains(t, diff.Pre[target].Storage, common.Hash{})
+		require.Empty(t, diff.Post[target].Code)
+		require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.Hash{}))
+	})
+
+	t.Run("prestate diff preserves override baseline after rollback", func(t *testing.T) {
+		slot := common.HexToHash("0x2")
+		override := common.HexToHash("0x9")
+		hookValue := common.HexToHash("0x7")
+		args := vmtypes.TransactionArgs{To: &target}
+		for _, tc := range []struct {
+			name        string
+			initial     common.Hash
+			revert      bool
+			runOnRevert bool
+			failure     error
+			hookGas     uint64
+			wantChange  bool
+		}{
+			{name: "reverted read", revert: true},
+			{name: "successful hook changes overridden slot", revert: true, runOnRevert: true, wantChange: true},
+			{name: "successful hook writes original value", initial: hookValue, revert: true, runOnRevert: true, wantChange: true},
+			{name: "rejected hook", failure: traceDenial{}},
+			{name: "hook out of gas", hookGas: 200000},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				initial := tc.initial
+				if initial == (common.Hash{}) {
+					initial = common.HexToHash("0x3")
+				}
+				keeper.SetState(ctx, target, slot, initial.Bytes())
+				hooks.runOnRevert, hooks.failure, hooks.gas, hooks.calls = tc.runOnRevert, tc.failure, tc.hookGas, nil
+				code := hexutil.Bytes(common.FromHex("0x6002545000")) // Read slot two and stop.
+				if tc.revert {
+					code = common.FromHex("0x6002545060006000fd") // Read slot two and revert.
+				}
+				stateDiff := map[common.Hash]common.Hash{slot: override}
+				config := map[string]any{
+					"tracer":       "prestateTracer",
+					"tracerConfig": map[string]bool{"diffMode": true},
+					"stateOverrides": rpctypes.StateOverride{
+						target: {Code: &code, StateDiff: &stateDiff},
+					},
+				}
+				type account struct {
+					Code    hexutil.Bytes
+					Storage map[common.Hash]common.Hash
+				}
+				var diff struct {
+					Pre  map[common.Address]account
+					Post map[common.Address]account
+				}
+				require.NoError(t, client.Call(&diff, "debug_traceCall", args, height, config))
+				if tc.wantChange {
+					require.Equal(t, map[common.Hash]common.Hash{slot: override}, diff.Pre[target].Storage)
+					require.Equal(t, map[common.Hash]common.Hash{slot: hookValue}, diff.Post[target].Storage)
+					require.Empty(t, diff.Post[target].Code)
+				} else {
+					require.NotContains(t, diff.Pre, target)
+					require.NotContains(t, diff.Post, target)
+				}
+				require.Equal(t, initial, keeper.GetState(ctx, target, slot))
+			})
+		}
+	})
+
+	t.Run("prestate diff preserves full storage overrides", func(t *testing.T) {
+		slot := common.HexToHash("0x2")
+		stored := common.HexToHash("0x3")
+		overridden := common.HexToHash("0x9")
+		hookValue := common.HexToHash("0x7")
+		keeper.SetState(ctx, target, slot, stored.Bytes())
+		hooks.failure, hooks.gas, hooks.runOnRevert = nil, 0, true
+		t.Cleanup(func() { hooks.storageHook = nil })
+
+		for _, tc := range []struct {
+			name      string
+			bytecode  string
+			omitSlot  bool
+			hookWrite func(sdk.Context)
+			wantPre   map[common.Hash]common.Hash
+			wantPost  map[common.Hash]common.Hash
+		}{
+			{name: "read only", bytecode: "0x6002545000"},
+			{name: "read omitted slot", bytecode: "0x6002545000", omitSlot: true},
+			{
+				name: "reverted call then hook publishes original SDK value", bytecode: "0x6002545060006000fd",
+				hookWrite: func(ctx sdk.Context) {
+					child, write := ctx.CacheContext()
+					keeper.SetState(child, target, slot, stored.Bytes())
+					write()
+				},
+				wantPre: map[common.Hash]common.Hash{slot: overridden}, wantPost: map[common.Hash]common.Hash{slot: stored},
+			},
+			{
+				name: "reverted call then hook discards original SDK value", bytecode: "0x6002545060006000fd",
+				hookWrite: func(ctx sdk.Context) {
+					child, _ := ctx.CacheContext()
+					keeper.SetState(child, target, slot, stored.Bytes())
+				},
+			},
+			{
+				name: "EVM writes original SDK value", bytecode: "0x600360025500",
+				wantPre: map[common.Hash]common.Hash{slot: overridden}, wantPost: map[common.Hash]common.Hash{slot: stored},
+			},
+			{
+				name: "successful hook publishes nested write", bytecode: "0x6002545000",
+				hookWrite: func(ctx sdk.Context) {
+					child, write := ctx.CacheContext()
+					keeper.SetState(child, target, slot, hookValue.Bytes())
+					write()
+				},
+				wantPre: map[common.Hash]common.Hash{slot: overridden}, wantPost: map[common.Hash]common.Hash{slot: hookValue},
+			},
+			{
+				name: "hook discards nested write", bytecode: "0x6002545000",
+				hookWrite: func(ctx sdk.Context) {
+					child, _ := ctx.CacheContext()
+					keeper.SetState(child, target, slot, hookValue.Bytes())
+				},
+			},
+			{
+				name: "successful hook deletes slot", bytecode: "0x6002545000",
+				hookWrite: func(ctx sdk.Context) { keeper.DeleteState(ctx, target, slot) },
+				wantPre:   map[common.Hash]common.Hash{slot: overridden},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var hookReads []common.Hash
+				hooks.storageHook = func(hookCtx sdk.Context) {
+					hookReads = append(hookReads, keeper.GetState(hookCtx, target, slot))
+					if tc.hookWrite != nil {
+						tc.hookWrite(hookCtx)
+					}
+				}
+				hooks.calls = nil
+				code := hexutil.Bytes(common.FromHex(tc.bytecode))
+				storage := map[common.Hash]common.Hash{}
+				if !tc.omitSlot {
+					storage[slot] = overridden
+				}
+				config := map[string]any{
+					"tracer":       "prestateTracer",
+					"tracerConfig": map[string]bool{"diffMode": true},
+					"stateOverrides": rpctypes.StateOverride{
+						target: {Code: &code, State: &storage},
+					},
+				}
+				type account struct {
+					Storage map[common.Hash]common.Hash
+				}
+				var diff struct {
+					Pre  map[common.Address]account
+					Post map[common.Address]account
+				}
+				args := vmtypes.TransactionArgs{To: &target}
+				var standalone json.RawMessage
+				require.NoError(t, client.Call(&standalone, "debug_traceCall", args, height, config))
+				require.NoError(t, json.Unmarshal(standalone, &diff))
+				require.Len(t, hooks.calls, 1)
+				require.Equal(t, []common.Hash{stored}, hookReads, "the override must not change SDK reads in the hook")
+				if tc.wantPre != nil {
+					require.Equal(t, tc.wantPre, diff.Pre[target].Storage)
+				} else {
+					require.NotContains(t, diff.Pre, target)
+				}
+				switch {
+				case tc.wantPost != nil:
+					require.Equal(t, tc.wantPost, diff.Post[target].Storage)
+				case tc.wantPre == nil:
+					require.NotContains(t, diff.Post, target)
+				default:
+					require.Empty(t, diff.Post[target].Storage)
+				}
+
+				config["tracer"] = "muxTracer"
+				config["tracerConfig"] = json.RawMessage(`{
+					"prestateTracer":{"diffMode":true},
+					"muxTracer":{
+						"prestateTracer":{"diffMode":true},
+						"muxTracer":{"prestateTracer":{"diffMode":true,"disableStorage":true}}
+					}
+				}`)
+				var mux struct {
+					Prestate json.RawMessage `json:"prestateTracer"`
+					Nested   struct {
+						Prestate json.RawMessage `json:"prestateTracer"`
+						Nested   struct {
+							Prestate json.RawMessage `json:"prestateTracer"`
+						} `json:"muxTracer"`
+					} `json:"muxTracer"`
+				}
+				require.NoError(t, client.Call(&mux, "debug_traceCall", args, height, config))
+				require.JSONEq(t, string(standalone), string(mux.Prestate))
+				require.JSONEq(t, string(standalone), string(mux.Nested.Prestate))
+				require.JSONEq(t, `{"pre":{},"post":{}}`, string(mux.Nested.Nested.Prestate))
+				require.Equal(t, stored, keeper.GetState(ctx, target, slot))
+			})
+		}
+	})
 }
