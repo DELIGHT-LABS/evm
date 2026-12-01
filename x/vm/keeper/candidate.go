@@ -35,15 +35,16 @@ type txCandidateInput struct {
 // txCandidateResult holds EVM execution results, extended with receipt and hook
 // data during transaction processing.
 type txCandidateResult struct {
-	response   *types.MsgEthereumTxResponse
-	receipt    *ethtypes.Receipt
-	rawEVMGas  uint64
-	hookGas    uint64
-	chargedGas uint64
-	outOfGas   bool
-	hookFailed bool
-	cause      error
-	traceState *statedb.StateDB
+	response                *types.MsgEthereumTxResponse
+	receipt                 *ethtypes.Receipt
+	rawEVMGas               uint64
+	hookGas                 uint64
+	chargedGas              uint64
+	outOfGas                bool
+	hookFailed              bool
+	cause                   error
+	traceState              *statedb.StateDB
+	traceOverridesDiscarded bool
 }
 
 func (r *txCandidateResult) setChargedGas(gas uint64) {
@@ -129,6 +130,7 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 
 	traceCtx := parentCtx
 	if input.simulate && input.tracer != nil {
+		result.traceOverridesDiscarded = input.overrides != nil
 		defer func() { result.traceState = statedb.New(traceCtx, k, input.txConfig) }()
 	}
 	evmSucceeded := !response.Failed()
@@ -214,6 +216,9 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 
 	if !result.hookFailed {
 		traceCtx = activeCtx
+		if evmSucceeded {
+			result.traceOverridesDiscarded = false
+		}
 		if !input.simulate {
 			commitCandidate()
 		}

@@ -8,9 +8,9 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
-	_ "github.com/ethereum/go-ethereum/eth/tracers/native"
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -18,20 +18,25 @@ import (
 	"google.golang.org/grpc/status"
 
 	evmtrace "github.com/cosmos/evm/trace"
+	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/tracer/prestate"
 	"github.com/cosmos/evm/x/vm/types"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 type queryTrace struct {
-	ctx      sdk.Context
-	tracer   *tracers.Tracer
-	deadline context.Context
-	cancel   context.CancelFunc
-	span     trace.Span
+	ctx          sdk.Context
+	tracer       *tracers.Tracer
+	deferred     *deferredTraceHooks
+	prestateDiff *prestate.Diff
+	prestateBase tracing.StateDB
+	deadline     context.Context
+	cancel       context.CancelFunc
+	span         trace.Span
 }
 
-func prepareQueryTrace(ctx sdk.Context, msg *core.Message, config traceTxConfig) (_ *queryTrace, err error) {
+func (k *Keeper) prepareQueryTrace(ctx sdk.Context, msg *core.Message, config traceTxConfig) (_ *queryTrace, err error) {
 	traceConfig := config.traceConfig
 	if traceConfig == nil {
 		traceConfig = &types.TraceConfig{}
@@ -64,22 +69,22 @@ func prepareQueryTrace(ctx sdk.Context, msg *core.Message, config traceTxConfig)
 		GetResult: sLogger.GetResult,
 		Stop:      sLogger.Stop,
 	}
+	var prestateTargets []prestate.Target
 	if traceConfig.Tracer != "" {
-		var cfg json.RawMessage
-		if traceConfig.TracerJsonConfig != "" {
-			cfg = json.RawMessage(traceConfig.TracerJsonConfig)
+		factory := queryTracerFactory{
+			context: &tracers.Context{
+				BlockHash: common.BytesToHash(ctx.HeaderHash()),
+				TxIndex:   int(config.txConfig.TxIndex), //#nosec G115 -- int overflow is not a concern here
+				TxHash:    config.txConfig.TxHash,
+			},
+			chainConfig:     types.GetEthChainConfig(),
+			observePrestate: !config.simulate || k.HasHooks(),
 		}
-		evmTracer, err = tracers.DefaultDirectory.New(traceConfig.Tracer, &tracers.Context{
-			BlockHash: common.BytesToHash(ctx.HeaderHash()),
-			TxIndex:   int(config.txConfig.TxIndex), //#nosec G115 -- int overflow is not a concern here
-			TxHash:    config.txConfig.TxHash,
-		}, cfg, types.GetEthChainConfig())
+		evmTracer, err = factory.newTracer(traceConfig.Tracer, json.RawMessage(traceConfig.TracerJsonConfig))
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-	}
-	if traceConfig.Tracer == "callTracerLegacy" {
-		finalizeLegacyCallTrace(evmTracer)
+		prestateTargets = factory.prestateTargets
 	}
 
 	timeout := defaultTraceTimeout
@@ -90,16 +95,29 @@ func prepareQueryTrace(ctx sdk.Context, msg *core.Message, config traceTxConfig)
 		}
 	}
 	deadline, cancel := context.WithTimeout(ctx.Context(), timeout)
+	traceCtx := buildTraceCtx(ctx, msg.GasLimit)
+	observedCtx, prestateDiff, err := k.preparePrestateTrace(traceCtx, config, prestateTargets)
+	if err != nil {
+		cancel()
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	var prestateBase tracing.StateDB
+	if prestateDiff != nil && config.stateOverrides != nil {
+		prestateBase = statedb.New(traceCtx, k, config.txConfig)
+	}
 	return &queryTrace{
-		ctx:      buildTraceCtx(ctx, msg.GasLimit),
-		tracer:   evmTracer,
-		deadline: deadline,
-		cancel:   cancel,
-		span:     span,
+		ctx:          observedCtx,
+		tracer:       evmTracer,
+		deferred:     deferRootTrace(evmTracer.Hooks),
+		prestateDiff: prestateDiff,
+		prestateBase: prestateBase,
+		deadline:     deadline,
+		cancel:       cancel,
+		span:         span,
 	}, nil
 }
 
-// start watches the timeout after the caller has finished decorating the tracer.
+// start watches the timeout using the prepared tracer's final Stop callback.
 func (t *queryTrace) start() {
 	stop := t.tracer.Stop
 	go func() {
@@ -115,7 +133,24 @@ func (t *queryTrace) close(err error) {
 	evmtrace.EndSpanErr(t.span, err)
 }
 
-func (t *queryTrace) result() (*any, error) {
+func (t *queryTrace) result(finalErr error, output []byte, candidate *txCandidateResult, finalState *statedb.StateDB) (*any, error) {
+	var resultState tracing.StateDB = finalState
+	if t.prestateDiff != nil {
+		var base tracing.StateDB
+		if candidate.traceOverridesDiscarded {
+			base = t.prestateBase
+		}
+		var err error
+		store := finalState.GetContext().MultiStore()
+		if candidate.hookFailed || candidate.outOfGas {
+			store = nil // Read from the parent, but never flush it as a surviving candidate.
+		}
+		resultState, err = t.prestateDiff.Finish(finalState, base, store)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	t.deferred.finish(finalErr, output, candidate.receipt, resultState)
 	var result any
 	result, err := t.tracer.GetResult()
 	if err != nil {

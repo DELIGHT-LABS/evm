@@ -646,9 +646,11 @@ func (k *Keeper) prepareEstimateSenderOverrides(
 }
 
 type traceTxConfig struct {
-	evmConfig   *statedb.EVMConfig
-	txConfig    statedb.TxConfig
-	traceConfig *types.TraceConfig
+	evmConfig      *statedb.EVMConfig
+	txConfig       statedb.TxConfig
+	traceConfig    *types.TraceConfig
+	stateOverrides *rpctypes.StateOverride
+	simulate       bool
 }
 
 // TraceTx configures a new tracer according to the provided configuration, and
@@ -924,10 +926,12 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 		}
 	}
 
-	prepared, err := prepareQueryTrace(ctx, msg, traceTxConfig{
-		evmConfig:   cfg,
-		txConfig:    txConfig,
-		traceConfig: req.GetTraceConfig(),
+	prepared, err := k.prepareQueryTrace(ctx, msg, traceTxConfig{
+		evmConfig:      cfg,
+		txConfig:       txConfig,
+		traceConfig:    req.GetTraceConfig(),
+		stateOverrides: overrides,
+		simulate:       true,
 	})
 	if err != nil {
 		return nil, err
@@ -935,7 +939,6 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 	defer func() { prepared.close(err) }()
 	prepared.start()
 
-	deferred := deferRootTrace(prepared.tracer.Hooks)
 	candidate, err := k.runTxCandidate(prepared.ctx, txCandidateInput{
 		msg:       *msg,
 		txType:    args.TxType(ethtypes.LegacyTxType),
@@ -943,7 +946,7 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 		txConfig:  txConfig,
 		overrides: overrides,
 		simulate:  true,
-		tracer:    deferred.hooks,
+		tracer:    prepared.deferred.hooks,
 	})
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -958,8 +961,7 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 	case vm.ErrOutOfGas.Error():
 		finalErr = vm.ErrOutOfGas
 	}
-	deferred.finish(finalErr, output, candidate.receipt, candidate.traceState)
-	result, err := prepared.result()
+	result, err := prepared.result(finalErr, output, candidate, candidate.traceState)
 	if err != nil {
 		return nil, err
 	}
@@ -990,15 +992,14 @@ func (k *Keeper) traceTx(
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	prepared, err := prepareQueryTrace(ctx, msg, config)
+	prepared, err := k.prepareQueryTrace(ctx, msg, config)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { prepared.close(err) }()
 	ctx = prepared.ctx
 	prepared.start()
-	deferred := deferRootTrace(prepared.tracer.Hooks)
-	result, err := k.runTxCandidate(ctx, txCandidateInput{msg: *msg, txType: tx.Type(), cfg: config.evmConfig, txConfig: config.txConfig, tracer: deferred.hooks})
+	result, err := k.runTxCandidate(ctx, txCandidateInput{msg: *msg, txType: tx.Type(), cfg: config.evmConfig, txConfig: config.txConfig, tracer: prepared.deferred.hooks})
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -1013,8 +1014,7 @@ func (k *Keeper) traceTx(
 		result.receipt = &ethtypes.Receipt{GasUsed: msg.GasLimit, Status: ethtypes.ReceiptStatusFailed}
 	}
 	finalState := statedb.New(ctx, k, config.txConfig)
-	deferred.finish(finalErr, output, result.receipt, finalState)
-	return prepared.result()
+	return prepared.result(finalErr, output, result, finalState)
 }
 
 // BaseFee implements the Query/BaseFee gRPC method
