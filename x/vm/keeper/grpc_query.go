@@ -725,10 +725,13 @@ func (k Keeper) TraceTx(c context.Context, req *types.QueryTraceTxRequest) (_ *t
 	ctx = evmante.BuildEvmExecutionCtx(ctx).
 		WithGasMeter(storetypes.NewGasMeter(maxPredecessorGas))
 	for i, tx := range req.Predecessors {
+		if tx == nil || tx.AsTransaction() == nil {
+			return nil, status.Errorf(codes.Internal, "missing predecessor transaction at index %d", i)
+		}
 		ethTx := tx.AsTransaction()
 		msg, err := core.TransactionToMessage(ethTx, signer, cfg.BaseFee)
 		if err != nil {
-			continue
+			return nil, status.Errorf(codes.Internal, "failed to recover predecessor %s: %s", ethTx.Hash(), err)
 		}
 		msg.GasLimit = min(msg.GasLimit, maxPredecessorGas)
 		txConfig.TxHash = ethTx.Hash()
@@ -745,12 +748,9 @@ func (k Keeper) TraceTx(c context.Context, req *types.QueryTraceTxRequest) (_ *t
 	}
 
 	tx := req.Msg.AsTransaction()
-	txConfig.TxHash = tx.Hash()
-	if len(req.Predecessors) > 0 {
-		txConfig.TxIndex++
-	}
+	txConfig.TxIndex = uint(len(req.Predecessors))
 
-	result, err := k.traceTx(ctx, signer, tx, traceTxConfig{
+	result, _, err := k.traceTx(ctx, signer, tx, traceTxConfig{
 		evmConfig:   cfg,
 		txConfig:    txConfig,
 		traceConfig: req.TraceConfig,
@@ -825,18 +825,28 @@ func (k Keeper) TraceBlock(c context.Context, req *types.QueryTraceBlockRequest)
 
 	txConfig := statedb.NewEmptyTxConfig()
 
+	var blocked string
 	for i, tx := range req.Txs {
+		if blocked != "" {
+			results = append(results, &types.TxTraceResult{Error: blocked})
+			continue
+		}
 		result := types.TxTraceResult{}
-		ethTx := tx.AsTransaction()
-		txConfig.TxHash = ethTx.Hash()
 		txConfig.TxIndex = uint(i)
-		traceResult, err := k.traceTx(ctx, signer, ethTx, traceTxConfig{
+		var ethTx *ethtypes.Transaction
+		if tx != nil {
+			ethTx = tx.AsTransaction()
+		}
+		traceResult, replayComplete, err := k.traceTx(ctx, signer, ethTx, traceTxConfig{
 			evmConfig:   cfg,
 			txConfig:    txConfig,
 			traceConfig: req.TraceConfig,
 		})
 		if err != nil {
 			result.Error = err.Error()
+			if !replayComplete {
+				blocked = fmt.Sprintf("cannot trace after predecessor replay failed at index %d: %s", i, err)
+			}
 		} else {
 			result.Result = traceResult
 		}
@@ -976,32 +986,36 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 	}, nil
 }
 
-// traceTx do trace on one transaction, it returns a tuple: (traceResult, error).
+// traceTx reports whether replay can continue independently of tracer output.
 func (k *Keeper) traceTx(
 	ctx sdk.Context,
 	signer ethtypes.Signer,
 	tx *ethtypes.Transaction,
 	config traceTxConfig,
-) (_ *any, err error) {
+) (_ *any, replayComplete bool, err error) {
+	if tx == nil {
+		return nil, false, status.Error(codes.Internal, "missing transaction")
+	}
+	config.txConfig.TxHash = tx.Hash()
 	ctx, span := ctx.StartSpan(tracer, "traceTx", trace.WithAttributes(
 		attribute.String("tx_hash", tx.Hash().Hex()),
 	))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 	msg, err := core.TransactionToMessage(tx, signer, config.evmConfig.BaseFee)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, false, status.Error(codes.Internal, err.Error())
 	}
 
 	prepared, err := k.prepareQueryTrace(ctx, msg, config)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { prepared.close(err) }()
 	ctx = prepared.ctx
 	prepared.start()
 	result, err := k.runTxCandidate(ctx, txCandidateInput{msg: *msg, txType: tx.Type(), cfg: config.evmConfig, txConfig: config.txConfig, tracer: prepared.deferred.hooks})
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, predecessorReplayError(result, err) == nil, status.Error(codes.Internal, err.Error())
 	}
 	var finalErr error
 	var output []byte
@@ -1014,7 +1028,8 @@ func (k *Keeper) traceTx(
 		result.receipt = &ethtypes.Receipt{GasUsed: msg.GasLimit, Status: ethtypes.ReceiptStatusFailed}
 	}
 	finalState := statedb.New(ctx, k, config.txConfig)
-	return prepared.result(finalErr, output, result, finalState)
+	traceResult, err := prepared.result(finalErr, output, result, finalState)
+	return traceResult, true, err
 }
 
 // BaseFee implements the Query/BaseFee gRPC method

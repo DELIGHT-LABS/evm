@@ -7,13 +7,13 @@ import (
 	"math"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/pkg/errors"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	tmrpcclient "github.com/cometbft/cometbft/rpc/client"
 	tmrpctypes "github.com/cometbft/cometbft/rpc/core/types"
+	tmtypes "github.com/cometbft/cometbft/types"
 
 	rpctypes "github.com/cosmos/evm/rpc/types"
 	evmtrace "github.com/cosmos/evm/trace"
@@ -45,31 +45,25 @@ func (b *Backend) TraceTransaction(ctx context.Context, hash common.Hash, config
 		b.Logger.Debug("block not found", "height", transaction.Height)
 		return nil, err
 	}
+	if blk == nil {
+		return nil, fmt.Errorf("block not found at height %d", transaction.Height)
+	}
 
 	// check tx index is not out of bound
 	if len(blk.Block.Txs) > math.MaxUint32 {
 		return nil, fmt.Errorf("tx count %d is overfloing", len(blk.Block.Txs))
 	}
 	txsLen := uint32(len(blk.Block.Txs)) // #nosec G115 -- checked for int overflow already
-	if txsLen < transaction.TxIndex {
+	if txsLen <= transaction.TxIndex {
 		b.Logger.Debug("tx index out of bounds", "index", transaction.TxIndex, "hash", hash.String(), "height", blk.Block.Height)
 		return nil, fmt.Errorf("transaction not included in block %v", blk.Block.Height)
 	}
 
 	var predecessors []*evmtypes.MsgEthereumTx
-	for _, txBz := range blk.Block.Txs[:transaction.TxIndex] {
-		tx, err := b.ClientCtx.TxConfig.TxDecoder()(txBz)
+	if transaction.TxIndex > 0 {
+		predecessors, err = b.traceMessages(ctx, blk.Block, int(transaction.TxIndex)) // #nosec G115 -- index is within the block's slice bounds
 		if err != nil {
-			b.Logger.Debug("failed to decode transaction in block", "height", blk.Block.Height, "error", err.Error())
-			continue
-		}
-		for _, msg := range tx.GetMsgs() {
-			ethMsg, ok := msg.(*evmtypes.MsgEthereumTx)
-			if !ok {
-				continue
-			}
-
-			predecessors = append(predecessors, ethMsg)
+			return nil, err
 		}
 	}
 
@@ -80,16 +74,19 @@ func (b *Backend) TraceTransaction(ctx context.Context, hash common.Hash, config
 	}
 
 	// add predecessor messages in current cosmos tx
-	index := int(transaction.MsgIndex) // #nosec G115
-	for i := 0; i < index; i++ {
-		ethMsg, ok := tx.GetMsgs()[i].(*evmtypes.MsgEthereumTx)
+	msgs := tx.GetMsgs()
+	if uint64(transaction.MsgIndex) >= uint64(len(msgs)) {
+		return nil, fmt.Errorf("transaction message index %d out of bounds in block %d", transaction.MsgIndex, blk.Block.Height)
+	}
+	for _, msg := range msgs[:transaction.MsgIndex] {
+		ethMsg, ok := msg.(*evmtypes.MsgEthereumTx)
 		if !ok {
 			continue
 		}
 		predecessors = append(predecessors, ethMsg)
 	}
 
-	ethMessage, ok := tx.GetMsgs()[transaction.MsgIndex].(*evmtypes.MsgEthereumTx)
+	ethMessage, ok := msgs[transaction.MsgIndex].(*evmtypes.MsgEthereumTx)
 	if !ok {
 		b.Logger.Debug("invalid transaction type", "type", fmt.Sprintf("%T", tx))
 		return nil, fmt.Errorf("invalid transaction type %T", tx)
@@ -152,6 +149,41 @@ func (b *Backend) convertConfig(config *rpctypes.TraceConfig) *evmtypes.TraceCon
 	return &cfg
 }
 
+// traceMessages collects the Ethereum transactions in the given prefix of a
+// Comet block. Missing results or undecodable included transactions cannot be
+// skipped: a later trace would then start from unverified state.
+func (b *Backend) traceMessages(ctx context.Context, block *tmtypes.Block, end int) ([]*evmtypes.MsgEthereumTx, error) {
+	blockRes, err := b.CometBlockResultByNumber(ctx, &block.Height)
+	if err != nil {
+		return nil, err
+	}
+	if blockRes == nil || len(blockRes.TxsResults) != len(block.Txs) {
+		return nil, fmt.Errorf("transaction results do not match block %d", block.Height)
+	}
+
+	txDecoder := b.ClientCtx.TxConfig.TxDecoder()
+	var messages []*evmtypes.MsgEthereumTx
+	for i, tx := range block.Txs[:end] {
+		result := blockRes.TxsResults[i]
+		if result == nil {
+			return nil, fmt.Errorf("missing transaction result at index %d in block %d", i, block.Height)
+		}
+		if !evmtypes.TxSucessOrExpectedFailure(result) {
+			continue
+		}
+		decoded, err := txDecoder(tx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode included transaction at index %d in block %d: %w", i, block.Height, err)
+		}
+		for _, msg := range decoded.GetMsgs() {
+			if ethMsg, ok := msg.(*evmtypes.MsgEthereumTx); ok {
+				messages = append(messages, ethMsg)
+			}
+		}
+	}
+	return messages, nil
+}
+
 // TraceBlock configures a new tracer according to the provided configuration, and
 // executes all the transactions contained within. The return value will be one item
 // per transaction, dependent on the requested tracer.
@@ -170,33 +202,9 @@ func (b *Backend) TraceBlock(ctx context.Context, height rpctypes.BlockNumber,
 		return []*evmtypes.TxTraceResult{}, nil
 	}
 
-	blockRes, err := b.CometBlockResultByNumber(ctx, &block.Block.Height)
+	txsMessages, err := b.traceMessages(ctx, block.Block, txsLength)
 	if err != nil {
-		b.Logger.Debug("block result not found", "height", block.Block.Height, "error", err.Error())
-		return nil, nil
-	}
-	txDecoder := b.ClientCtx.TxConfig.TxDecoder()
-
-	var txsMessages []*evmtypes.MsgEthereumTx
-	for i, tx := range txs {
-		if !evmtypes.TxSucessOrExpectedFailure(blockRes.TxsResults[i]) {
-			b.Logger.Debug("invalid tx result code", "cosmos-hash", hexutil.Encode(tx.Hash()))
-			continue
-		}
-		decodedTx, err := txDecoder(tx)
-		if err != nil {
-			b.Logger.Error("failed to decode transaction", "hash", txs[i].Hash(), "error", err.Error())
-			continue
-		}
-
-		for _, msg := range decodedTx.GetMsgs() {
-			ethMessage, ok := msg.(*evmtypes.MsgEthereumTx)
-			if !ok {
-				// Just considers Ethereum transactions
-				continue
-			}
-			txsMessages = append(txsMessages, ethMessage)
-		}
+		return nil, err
 	}
 
 	// minus one to get the context at the beginning of the block
@@ -233,7 +241,7 @@ func (b *Backend) TraceBlock(ctx context.Context, height rpctypes.BlockNumber,
 		return nil, err
 	}
 
-	decodedResults := make([]*evmtypes.TxTraceResult, txsLength)
+	decodedResults := make([]*evmtypes.TxTraceResult, 0, len(txsMessages))
 	if err := json.Unmarshal(res.Data, &decodedResults); err != nil {
 		return nil, err
 	}
