@@ -56,6 +56,10 @@ func (k Keeper) CallEVM(ctx sdk.Context, stateDB *statedb.StateDB, abi abi.ABI, 
 // Note: if you call this from a precompile context, ensure that
 // you use the existing stateDB.
 func (k Keeper) CallEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int) (_ *types.MsgEthereumTxResponse, err error) {
+	return k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil)
+}
+
+func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int, viewNonce *uint64) (_ *types.MsgEthereumTxResponse, err error) {
 	contractAddr := ""
 	if contract != nil {
 		contractAddr = contract.Hex()
@@ -80,9 +84,14 @@ func (k Keeper) CallEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 	if !callFromPrecompile {
 		callCtx = evmante.BuildEvmExecutionCtx(ctx)
 	}
-	nonce, err := k.accountKeeper.GetSequence(callCtx, from.Bytes())
-	if err != nil {
-		return nil, err
+	var nonce uint64
+	if viewNonce != nil {
+		nonce = *viewNonce
+	} else {
+		nonce, err = k.accountKeeper.GetSequence(callCtx, from.Bytes())
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Cap the gas limit of this internal EVM call by the gas remaining on the
@@ -149,9 +158,21 @@ func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contr
 	limitedByParent := effectiveGasCap.IsUint64() && effectiveGasCap.Uint64() == remainingGas
 
 	execCtx := vmtracer.WithoutManager(buildTraceCtx(ctx, remainingGas))
-	stateDB := statedb.New(execCtx, k, statedb.NewEmptyTxConfig())
+	live := evmViewStateFromContext(execCtx)
+	if live != nil {
+		// Consume the binding: a new execution must not inherit the outer
+		// observer's state as the source of its own nested view calls.
+		execCtx = WithEVMViewState(execCtx, nil)
+	}
+	stateDB := statedb.NewBranch(execCtx, k, live)
+	execCtx = stateDB.GetContext()
+	var viewNonce *uint64
+	if live != nil && stateDB.Exist(from) {
+		nonce := stateDB.GetNonce(from)
+		viewNonce = &nonce
+	}
 
-	res, err := k.CallEVMWithData(execCtx, stateDB, from, contract, data, false, false, effectiveGasCap)
+	res, err := k.callEVMWithData(execCtx, stateDB, from, contract, data, false, false, effectiveGasCap, viewNonce)
 	if err != nil {
 		parentOutOfGas := limitedByParent &&
 			(res != nil && res.VmError == vm.ErrOutOfGas.Error() ||
