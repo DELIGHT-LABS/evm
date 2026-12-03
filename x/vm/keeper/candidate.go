@@ -65,7 +65,7 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 	// create a cache context to revert state. The cache context is only committed when both tx and hooks executed successfully.
 	// Didn't use `Snapshot` because the context stack has exponential complexity on certain operations,
 	// thus restricted to be used only inside `ApplyMessage`.
-	candidateCtx, commitCandidate := parentCtx.CacheContext()
+	candidateCtx, commitCandidate := statedb.BranchContext(parentCtx)
 	journalOnly := input.simulate && !k.HasHooks()
 	evmCtx := candidateCtx
 	if !journalOnly {
@@ -150,7 +150,7 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 		// If the tx failed we discard the old context and create a new one, so
 		// PostTxProcessing can persist data even if the tx fails. Preserve the
 		// execution context so post-tx hooks can still access tracer state.
-		candidateCtx, commitCandidate = parentCtx.CacheContext()
+		candidateCtx, commitCandidate = statedb.BranchContext(parentCtx)
 		activeCtx = buildTraceCtx(candidateCtx, input.msg.GasLimit).
 			WithContext(evmCtx.Context())
 	}

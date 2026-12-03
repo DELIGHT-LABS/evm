@@ -3,6 +3,8 @@ package statedb
 import (
 	"bytes"
 	"fmt"
+	"iter"
+	"maps"
 	"math/big"
 	"sort"
 
@@ -317,4 +319,60 @@ func (s *stateObject) SetStorage(storage Storage) {
 
 func (s *stateObject) setState(key, value common.Hash) {
 	s.dirtyStorage[key] = value
+}
+
+// forEachViewStorage merges in-memory slots with stored slots in ascending key order
+// for GetStorageRoot. A full override replaces stored slots instead.
+func (s *stateObject) forEachViewStorage(stored iter.Seq2[common.Hash, common.Hash], visit func(common.Hash, common.Hash) bool) {
+	if s.overrideStorage == nil && len(s.originStorage) == 0 && len(s.dirtyStorage) == 0 {
+		stored(visit)
+		return
+	}
+	baseline := s.overrideStorage
+	if baseline == nil {
+		baseline = s.originStorage
+	}
+	overlay := baseline.Copy()
+	maps.Copy(overlay, s.dirtyStorage)
+	keys := overlay.SortedKeys()
+	var zero common.Hash
+	// commitWithCtx writes a physical row for every dirty slot, even zero.
+	// A fully reverted account can still have dirtyStorage but no pending writes.
+	var pendingWrites Storage
+	if s.overrideStorage == nil && !s.selfDestructed && s.db.journal.dirties[s.address] != 0 {
+		pendingWrites = s.dirtyStorage
+	}
+	visitOverlay := func(key common.Hash, keepStoredZero bool) bool {
+		overlayValue := overlay[key]
+		if overlayValue == zero && !keepStoredZero {
+			if _, written := pendingWrites[key]; !written {
+				return true
+			}
+		}
+		return visit(key, overlayValue)
+	}
+	if s.overrideStorage == nil {
+		for key, sdkValue := range stored {
+			for len(keys) != 0 && keys[0].Cmp(key) < 0 {
+				overlayKey := keys[0]
+				keys = keys[1:]
+				if !visitOverlay(overlayKey, false) {
+					return
+				}
+			}
+			if len(keys) != 0 && keys[0] == key {
+				keys = keys[1:]
+				if !visitOverlay(key, sdkValue == zero && s.originStorage[key] == zero) {
+					return
+				}
+			} else if !visit(key, sdkValue) {
+				return
+			}
+		}
+	}
+	for _, key := range keys {
+		if !visitOverlay(key, false) {
+			return
+		}
+	}
 }

@@ -25,6 +25,12 @@
 //     sequential top-level calls receive separate managers.
 //   - CallEVMViewWithData for isolated, non-committing reads. These
 //     calls use an independent manager, not the parent's session tracers.
+//     A policy observer can pass keeper.WithEVMViewState(callbackCtx, live)
+//     to its existing getters, where live is the *statedb.StateDB received at
+//     OnTxStart. EVM reads see the current frame's accounts, code and slots.
+//     Native keepers read the callback's SDK branch; opening the view does
+//     not flush pending EVM balances into it. The binding is synchronous and
+//     is not inherited. This is not STATICCALL: view writes are discarded.
 //   - EthCall, EstimateGas, TraceCall, TraceTx, and TraceBlock for query and debug
 //     execution. Gas-estimation candidates and replayed transactions each get
 //     their own manager. Debug tracers are preserved as the manager's base hooks.
