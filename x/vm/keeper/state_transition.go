@@ -264,6 +264,23 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (_ 
 		cfg:      cfg,
 		txConfig: txConfig,
 	})
+	if result != nil && (result.hookFailed || result.outOfGas) {
+		chargedGas := result.chargedGas
+		if err != nil {
+			chargedGas = ctx.GasMeter().Limit()
+		}
+		k.Logger(ctx).Error(
+			"tx post processing failed",
+			"tx_hash", txConfig.TxHash.Hex(),
+			"tx_type", tx.Type(),
+			"tx_index", txConfig.TxIndex,
+			"evm_raw_gas_used", result.rawEVMGas,
+			"post_hook_gas_used", result.hookGas,
+			"charged_gas_used", chargedGas,
+			"gas_limit", msg.GasLimit,
+			"out_of_gas", result.outOfGas,
+		)
+	}
 	if err != nil {
 		// when a transaction contains multiple msg, as long as one of the msg fails
 		// all gas will be deducted. so is not msg.Gas()
@@ -289,7 +306,6 @@ func (k *Keeper) applyTransactionWithoutPostTxHooks(
 	tmpCtx, commitFn := ctx.CacheContext()
 
 	tmpCtx, tracingHooks := k.prepareTracing(tmpCtx, msg, txConfig, true)
-	// pass true to commit the StateDB
 	stateDB := statedb.New(tmpCtx, k, txConfig)
 	res, err := k.ApplyMessageWithConfig(tmpCtx, stateDB, msg, tracingHooks, true, false, cfg, txConfig, false, nil)
 	if err != nil {
@@ -330,13 +346,24 @@ func (k *Keeper) applyTransactionWithoutPostTxHooks(
 	return res, nil
 }
 
-// ApplyMessage calls ApplyMessageWithConfig with an empty TxConfig.
+type messageResult struct {
+	response    *types.MsgEthereumTxResponse
+	rawEVMGas   uint64
+	domainCause error
+}
+
+// ApplyMessage executes a message with an empty TxConfig.
 // Direct callers must explicitly initialize composable tracing in the context,
 // StateDB, and tracingHooks. Prefer ApplyTransaction or CallEVM/CallEVMWithData
 // when applicable; see the x/vm/tracer package documentation for manual setup.
 // Note: if you call this from a precompile context, ensure that
 // you use the existing stateDB.
 func (k *Keeper) ApplyMessage(ctx sdk.Context, stateDB *statedb.StateDB, msg core.Message, tracingHooks *tracing.Hooks, commit, callFromPrecompile, internal bool) (*types.MsgEthereumTxResponse, error) {
+	result, err := k.applyMessage(ctx, stateDB, msg, tracingHooks, commit, callFromPrecompile, internal)
+	return result.response, err
+}
+
+func (k *Keeper) applyMessage(ctx sdk.Context, stateDB *statedb.StateDB, msg core.Message, tracingHooks *tracing.Hooks, commit, callFromPrecompile, internal bool) (messageResult, error) {
 	ctx, span := ctx.StartSpan(tracer, "ApplyMessage", trace.WithAttributes(
 		attribute.Bool("commit", commit),
 		attribute.Bool("internal", internal),
@@ -345,11 +372,11 @@ func (k *Keeper) ApplyMessage(ctx sdk.Context, stateDB *statedb.StateDB, msg cor
 	defer span.End()
 	cfg, err := k.EVMConfig(ctx, ctx.BlockHeader().ProposerAddress)
 	if err != nil {
-		return nil, errorsmod.Wrap(err, "failed to load evm config")
+		return messageResult{}, errorsmod.Wrap(err, "failed to load evm config")
 	}
 
 	txConfig := statedb.NewEmptyTxConfig()
-	return k.ApplyMessageWithConfig(ctx, stateDB, msg, tracingHooks, commit, callFromPrecompile, cfg, txConfig, internal, nil)
+	return k.applyMessageWithConfig(ctx, stateDB, msg, tracingHooks, commit, callFromPrecompile, cfg, txConfig, internal, nil)
 }
 
 // ApplyMessageWithConfig computes the new state by applying the given message against the existing state.
@@ -393,10 +420,12 @@ func (k *Keeper) ApplyMessage(ctx sdk.Context, stateDB *statedb.StateDB, msg cor
 //
 // # Commit parameter
 //
-// If commit is true, the `StateDB` will be committed or flushed (if called from within a precompile), otherwise discarded.
+// If commit is true and execution succeeds, commit the StateDB or flush it to the
+// cache context when called from a precompile. If commit is false, leave the
+// supplied StateDB uncommitted.
 func (k *Keeper) ApplyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateDB, msg core.Message, tracingHooks *tracing.Hooks, commit bool, callFromPrecompile bool, cfg *statedb.EVMConfig, txConfig statedb.TxConfig, internal bool, overrides *rpctypes.StateOverride) (*types.MsgEthereumTxResponse, error) {
-	response, _, err := k.applyMessageWithConfig(ctx, stateDB, msg, tracingHooks, commit, callFromPrecompile, cfg, txConfig, internal, overrides)
-	return response, err
+	result, err := k.applyMessageWithConfig(ctx, stateDB, msg, tracingHooks, commit, callFromPrecompile, cfg, txConfig, internal, overrides)
+	return result.response, err
 }
 
 func (k *Keeper) applyStateOverrides(ctx sdk.Context, stateDB *statedb.StateDB, rules params.Rules, overrides *rpctypes.StateOverride) (vm.PrecompiledContracts, error) {
@@ -414,7 +443,8 @@ func (k *Keeper) applyStateOverrides(ctx sdk.Context, stateDB *statedb.StateDB, 
 	return precompiles, nil
 }
 
-func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateDB, msg core.Message, tracingHooks *tracing.Hooks, commit bool, callFromPrecompile bool, cfg *statedb.EVMConfig, txConfig statedb.TxConfig, internal bool, overrides *rpctypes.StateOverride) (_ *types.MsgEthereumTxResponse, rawEVMGasUsed uint64, err error) {
+// applyMessageWithConfig executes a message and applies its state when commit is true.
+func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateDB, msg core.Message, tracingHooks *tracing.Hooks, commit bool, callFromPrecompile bool, cfg *statedb.EVMConfig, txConfig statedb.TxConfig, internal bool, overrides *rpctypes.StateOverride) (_ messageResult, err error) {
 	var (
 		ret   []byte // return bytes from evm execution
 		vmErr error  // vm errors do not effect consensus and are therefore not assigned to err
@@ -429,17 +459,21 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 
 	if stateDB == nil {
-		return nil, 0, types.ErrNilStateDB
+		return messageResult{}, types.ErrNilStateDB
 	}
 	ethCfg := types.GetEthChainConfig()
 	evm, restoreCodeReader := k.newEVMWithOverridePrecompiles(ctx, msg, cfg, tracingHooks, stateDB, overrides == nil)
-	defer restoreCodeReader()
+	defer func() {
+		if restoreCodeReader != nil {
+			restoreCodeReader()
+		}
+	}()
 	// Gas limit suffices for the floor data cost (EIP-7623)
 	rules := ethCfg.Rules(evm.Context.BlockNumber, true, evm.Context.Time)
 	if overrides != nil {
 		precompiles, err := k.applyStateOverrides(ctx, stateDB, rules, overrides)
 		if err != nil {
-			return nil, 0, errorsmod.Wrap(err, "failed to apply state override")
+			return messageResult{}, errorsmod.Wrap(err, "failed to apply state override")
 		}
 		evm.WithPrecompiles(precompiles)
 	}
@@ -471,7 +505,11 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 		}
 		txEnded = true
 		if vmCfg.Tracer != nil && vmCfg.Tracer.OnTxEnd != nil {
-			vmCfg.Tracer.OnTxEnd(&ethtypes.Receipt{GasUsed: msg.GasLimit - leftoverGas}, vmErr)
+			endErr := vmErr
+			if endErr == nil {
+				endErr = err
+			}
+			vmCfg.Tracer.OnTxEnd(&ethtypes.Receipt{GasUsed: msg.GasLimit - leftoverGas}, endErr)
 		}
 	}
 	defer finishTx()
@@ -483,21 +521,21 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 	intrinsicGas, err := k.GetEthIntrinsicGas(ctx, msg, ethCfg, contractCreation)
 	if err != nil {
 		// should have already been checked on Ante Handler
-		return nil, 0, errorsmod.Wrap(err, "intrinsic gas failed")
+		return messageResult{}, errorsmod.Wrap(err, "intrinsic gas failed")
 	}
 
 	// Should check again even if it is checked on Ante Handler, because eth_call don't go through Ante Handler.
 	if leftoverGas < intrinsicGas {
 		// eth_estimateGas will check for this exact error
-		return nil, 0, errorsmod.Wrap(core.ErrIntrinsicGas, "apply message")
+		return messageResult{}, errorsmod.Wrap(core.ErrIntrinsicGas, "apply message")
 	}
 	if rules.IsPrague {
 		floorDataGas, err := core.FloorDataGas(msg.Data)
 		if err != nil {
-			return nil, 0, err
+			return messageResult{}, err
 		}
 		if msg.GasLimit < floorDataGas {
-			return nil, 0, fmt.Errorf("%w: have %d, want %d", core.ErrFloorDataGas, msg.GasLimit, floorDataGas)
+			return messageResult{}, fmt.Errorf("%w: have %d, want %d", core.ErrFloorDataGas, msg.GasLimit, floorDataGas)
 		}
 	}
 	leftoverGas -= intrinsicGas
@@ -511,7 +549,7 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 
 	convertedValue, err := utils.Uint256FromBigInt(msg.Value)
 	if err != nil {
-		return nil, 0, err
+		return messageResult{}, err
 	}
 
 	if contractCreation {
@@ -564,7 +602,7 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 
 	// calculate gas refund
 	if msg.GasLimit < leftoverGas {
-		return nil, 0, errorsmod.Wrap(types.ErrGasOverflow, "apply message")
+		return messageResult{}, errorsmod.Wrap(types.ErrGasOverflow, "apply message")
 	}
 	// refund gas
 	maxUsedGas := msg.GasLimit - leftoverGas
@@ -594,26 +632,52 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 	}
 	gasUsed, err := calculateChargedGas(msg.GasLimit, temporaryGasUsed, 0, minGasMultiplier)
 	if err != nil {
-		return nil, 0, err
+		return messageResult{}, err
 	}
 	// reset leftoverGas, to be used by the tracingHooks
 	leftoverGas = msg.GasLimit - gasUsed
 
 	finishTx()
 
+	// if the execution reverted, we return the revert reason as the return data
+	if vmError == vm.ErrExecutionReverted.Error() {
+		ret = evm.ReturnData()
+	}
+	response := &types.MsgEthereumTxResponse{
+		GasUsed:        gasUsed,
+		MaxUsedGas:     maxUsedGas,
+		VmError:        vmError,
+		Ret:            ret,
+		Logs:           types.NewLogsFromEth(stateDB.Logs()),
+		Hash:           txConfig.TxHash.Hex(),
+		BlockHash:      ctx.HeaderHash(),
+		BlockTimestamp: evm.Context.Time,
+	}
+	restoreCodeReader()
+	restoreCodeReader = nil
+
+	result := messageResult{response: response, rawEVMGas: temporaryGasUsed}
 	if manager, ok := vmtracer.FromContext(ctx); ok {
-		if executionErr := manager.ExecutionError(); executionErr != nil {
-			return &types.MsgEthereumTxResponse{
-				GasUsed:    gasUsed,
-				MaxUsedGas: maxUsedGas,
-			}, temporaryGasUsed, errorsmod.Wrap(executionErr, "EVM execution rejected")
+		if cause := manager.ExecutionError(); cause != nil {
+			if data, ok := types.DomainRevertData(cause); ok {
+				result.domainCause = cause
+				if vmErr == nil {
+					// Policy rejection discards the successful execution's writes and their refund.
+					result.rawEVMGas = maxUsedGas
+					response.GasUsed = max(response.GasUsed, maxUsedGas)
+				}
+				response.VmError = vm.ErrExecutionReverted.Error()
+				response.Ret = data
+				response.Logs = nil
+			} else {
+				return result, errorsmod.Wrap(cause, "EVM execution rejected")
+			}
 		}
 	}
 
-	// The dirty states in `StateDB` is either committed or discarded after return
-	if commit {
-		// In a precompile context, we never want to commit, as that will collapse the cache stack.
-		// Instead, we want to flush to the cacheCtx.
+	// The dirty states in `StateDB` is either committed or discarded after return.
+	if commit && !response.Failed() {
+		// In a precompile context, flush without collapsing the cache stack.
 		if callFromPrecompile {
 			if err := stateDB.FlushToCacheCtx(); err != nil {
 				// The EVM work has already been performed, so the measured gas
@@ -629,31 +693,17 @@ func (k *Keeper) applyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateD
 				// repeat cheaply, since the failing commit discards the very
 				// state changes that earned the refund.
 				ctx.GasMeter().ConsumeGas(maxUsedGas, "apply evm message")
-				return nil, 0, errorsmod.Wrap(err, "failed to flush stateDB to cacheCtx")
+				return messageResult{}, errorsmod.Wrap(err, "failed to flush stateDB to cacheCtx")
 			}
 		} else {
 			if err := stateDB.Commit(); err != nil {
 				// See the comment on the FlushToCacheCtx error branch above.
 				ctx.GasMeter().ConsumeGas(maxUsedGas, "apply evm message")
-				return nil, 0, errorsmod.Wrap(err, "failed to commit stateDB")
+				return messageResult{}, errorsmod.Wrap(err, "failed to commit stateDB")
 			}
 		}
 	}
-
-	// if the execution reverted, we return the revert reason as the return data
-	if vmError == vm.ErrExecutionReverted.Error() {
-		ret = evm.ReturnData()
-	}
-	return &types.MsgEthereumTxResponse{
-		GasUsed:        gasUsed,
-		MaxUsedGas:     maxUsedGas,
-		VmError:        vmError,
-		Ret:            ret,
-		Logs:           types.NewLogsFromEth(stateDB.Logs()),
-		Hash:           txConfig.TxHash.Hex(),
-		BlockHash:      ctx.HeaderHash(),
-		BlockTimestamp: evm.Context.Time,
-	}, temporaryGasUsed, nil
+	return result, nil
 }
 
 // SetConsensusParamsInCtx will return the original context if consensus params already exist in it, otherwise, it will

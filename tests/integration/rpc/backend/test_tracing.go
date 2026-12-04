@@ -2,6 +2,7 @@ package backend
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -21,6 +22,7 @@ import (
 	"cosmossdk.io/log/v2"
 
 	"github.com/cosmos/cosmos-sdk/crypto"
+	errortypes "github.com/cosmos/cosmos-sdk/types/errors"
 )
 
 func (s *TestSuite) TestTraceTransaction() {
@@ -118,6 +120,7 @@ func (s *TestSuite) TestTraceTransaction() {
 					height      int64 = 1
 				)
 				RegisterBlockMultipleTxs(client, height, []types.Tx{txBz, txBz2})
+				RegisterBlockResultsWithTxs(client, height, []*abci.ExecTxResult{{Code: 0}, {Code: 0}})
 				RegisterTraceTransactionWithPredecessors(QueryClient, msgEthereumTx, []*evmtypes.MsgEthereumTx{msgEthereumTx})
 				RegisterConsensusParams(client, height)
 			},
@@ -419,6 +422,29 @@ func (s *TestSuite) TestTraceBlock() {
 	resBlockEmpty := tmrpctypes.ResultBlock{Block: emptyBlock, BlockID: emptyBlock.LastBlockID}
 	resBlockFilled := tmrpctypes.ResultBlock{Block: filledBlock, BlockID: filledBlock.LastBlockID}
 
+	txs := []types.Tx{bz}
+	hashes := []common.Hash{msgEthTx.Hash()}
+	txConfig := s.backend.ClientCtx.TxConfig
+	for _, nonce := range []uint64{1, 2} {
+		msg := evmtypes.NewTx(&evmtypes.EvmTxArgs{
+			ChainID: s.backend.EvmChainID, Nonce: nonce, To: &common.Address{},
+			Amount: big.NewInt(0), GasLimit: 100000, GasPrice: big.NewInt(1),
+		})
+		msg.From = s.from.Bytes()
+		builder := txConfig.NewTxBuilder()
+		s.Require().NoError(builder.SetMsgs(msg))
+		encoded, err := txConfig.TxEncoder()(builder.GetTx())
+		s.Require().NoError(err)
+		txs = append(txs, encoded)
+		hashes = append(hashes, msg.Hash())
+	}
+	s.Require().NotEqual(hashes[0], hashes[1])
+	s.Require().NotEqual(hashes[0], hashes[2])
+	s.Require().NotEqual(hashes[1], hashes[2])
+	filteredBlock := types.MakeBlock(1, txs, nil, nil)
+	filteredBlock.ChainID = ChainID.ChainID
+	resBlockFiltered := tmrpctypes.ResultBlock{Block: filteredBlock, BlockID: filteredBlock.LastBlockID}
+
 	testCases := []struct {
 		name            string
 		registerMock    func()
@@ -426,6 +452,7 @@ func (s *TestSuite) TestTraceBlock() {
 		resBlock        *tmrpctypes.ResultBlock
 		config          *rpctypes.TraceConfig
 		expPass         bool
+		expUpstreamErr  error
 	}{
 		{
 			"pass - no transaction returning empty array",
@@ -434,6 +461,7 @@ func (s *TestSuite) TestTraceBlock() {
 			&resBlockEmpty,
 			&rpctypes.TraceConfig{},
 			true,
+			nil,
 		},
 		{
 			"fail - cannot unmarshal data",
@@ -448,6 +476,7 @@ func (s *TestSuite) TestTraceBlock() {
 			&resBlockFilled,
 			&rpctypes.TraceConfig{},
 			false,
+			nil,
 		},
 		{
 			"fail - TendermintBlockResultByNumber returns error",
@@ -458,7 +487,8 @@ func (s *TestSuite) TestTraceBlock() {
 			nil,
 			&resBlockFilled,
 			&rpctypes.TraceConfig{},
-			true,
+			false,
+			errortypes.ErrInvalidRequest,
 		},
 		{
 			"skip invalid tx result code - transaction failed",
@@ -470,14 +500,17 @@ func (s *TestSuite) TestTraceBlock() {
 					Data: []byte(`[{"result": "trace1"}, {"result": "trace2"}]`),
 				}
 				queryClient := s.backend.QueryClient.QueryClient.(*mocks.EVMQueryClient)
-				queryClient.EXPECT().TraceBlock(mock.Anything, mock.AnythingOfType("*types.QueryTraceBlockRequest")).
+				queryClient.EXPECT().TraceBlock(mock.Anything, mock.MatchedBy(func(req *evmtypes.QueryTraceBlockRequest) bool {
+					return len(req.Txs) == 2 && req.Txs[0].Hash() == hashes[0] && req.Txs[1].Hash() == hashes[2]
+				})).
 					Return(traceResult, nil).
 					Once()
 			},
 			[]*evmtypes.TxTraceResult{{Result: "trace1"}, {Result: "trace2"}},
-			&resBlockFilled,
+			&resBlockFiltered,
 			&rpctypes.TraceConfig{},
 			true,
+			nil,
 		},
 	}
 
@@ -488,10 +521,14 @@ func (s *TestSuite) TestTraceBlock() {
 
 			traceResults, err := s.backend.TraceBlock(s.Ctx(), 1, tc.config, tc.resBlock)
 
-			if tc.expPass {
+			switch {
+			case tc.expUpstreamErr != nil:
+				s.Require().ErrorIs(err, tc.expUpstreamErr)
+				s.Require().Nil(traceResults)
+			case tc.expPass:
 				s.Require().NoError(err)
 				s.Require().Equal(tc.expTraceResults, traceResults)
-			} else {
+			default:
 				s.Require().Error(err)
 			}
 		})

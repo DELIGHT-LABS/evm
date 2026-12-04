@@ -12,6 +12,7 @@ import (
 
 	evmtrace "github.com/cosmos/evm/trace"
 	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/tracer/prestate"
 	"github.com/cosmos/evm/x/vm/types"
 
 	errorsmod "cosmossdk.io/errors"
@@ -413,6 +414,7 @@ func (k *Keeper) DeleteAccount(ctx sdk.Context, addr common.Address) error {
 
 	// remove auth account
 	k.accountKeeper.RemoveAccount(ctx, acct)
+	prestate.RecordAccountDeletion(ctx, addr)
 
 	k.Logger(ctx).Debug(
 		"account suicided",

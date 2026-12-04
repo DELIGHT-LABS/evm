@@ -1713,7 +1713,7 @@ func (s *KeeperTestSuite) TestEstimateGasPostTxHookFailureClasses() {
 		{
 			name:        "ordinary error is stable",
 			hook:        &FailureHook{},
-			errContains: "failed to execute post transaction processing",
+			errContains: "EVM execution rejected: EVM hook *vm.FailureHook failed: post tx processing failed",
 		},
 		{
 			name: "hook out of gas reports allowance",
@@ -1742,10 +1742,12 @@ func (s *KeeperTestSuite) TestEstimateGasPostTxHookFailureClasses() {
 				ProposerAddress: s.Network.GetContext().BlockHeader().ProposerAddress,
 			}
 
-			_, firstErr := s.Network.GetEvmClient().EstimateGas(s.Network.GetContext(), req)
-			_, secondErr := s.Network.GetEvmClient().EstimateGas(s.Network.GetContext(), req)
+			first, firstErr := s.Network.GetEvmClient().EstimateGas(s.Network.GetContext(), req)
+			second, secondErr := s.Network.GetEvmClient().EstimateGas(s.Network.GetContext(), req)
 			s.Require().Error(firstErr)
 			s.Require().Error(secondErr)
+			s.Require().Nil(first)
+			s.Require().Nil(second)
 			s.Require().Contains(firstErr.Error(), tc.errContains)
 			s.Require().Equal(firstErr.Error(), secondErr.Error())
 		})
@@ -2354,14 +2356,18 @@ func (s *KeeperTestSuite) TestTraceTx() {
 				txArgs, err := s.Factory.GenerateDeployContractArgs(senderKey.Addr, types.EvmTxArgs{}, deploymentData)
 				s.Require().NoError(err)
 
-				txMsg, err := s.Factory.GenerateMsgEthereumTx(senderKey.Priv, txArgs)
+				signedTx, err := s.Factory.GenerateSignedEthTx(senderKey.Priv, txArgs)
 				s.Require().NoError(err)
-
-				_, err = s.Factory.ExecuteEthTx(
-					senderKey.Priv,
-					txArgs, // Default values
-				)
+				txBytes, err := s.Network.GetEncodingConfig().TxConfig.TxEncoder()(signedTx)
 				s.Require().NoError(err)
+				delivered, err := s.Network.BroadcastTxSync(txBytes)
+				s.Require().NoError(err)
+				s.Require().True(delivered.IsOK(), delivered.Log)
+				delivery, err := types.DecodeTxResponse(delivered.Data)
+				s.Require().NoError(err)
+				s.Require().False(delivery.Failed(), delivery.VmError)
+				txMsg, ok := signedTx.GetMsgs()[0].(*types.MsgEthereumTx)
+				s.Require().True(ok)
 
 				params := s.Network.App.GetEVMKeeper().GetParams(s.Network.GetContext())
 				params.AccessControl = types.AccessControl{
@@ -2371,7 +2377,7 @@ func (s *KeeperTestSuite) TestTraceTx() {
 				}
 				err = s.Network.App.GetEVMKeeper().SetParams(s.Network.GetContext(), params)
 				s.Require().NoError(err)
-				return []*types.MsgEthereumTx{&txMsg}
+				return []*types.MsgEthereumTx{txMsg}
 			},
 			expPass: true,
 			expectedTrace: "{\"gas\":34780,\"failed\":false," +

@@ -180,3 +180,84 @@ func (e *RevertError) RevertData() []byte {
 	}
 	return common.CopyBytes(e.revertBytes)
 }
+
+// MultiErrorUnwrapper exposes multiple underlying errors.
+type MultiErrorUnwrapper interface {
+	error
+	Unwrap() []error
+}
+
+// RevertDataCarrier is an error that carries ABI-encoded revert data.
+type RevertDataCarrier interface {
+	error
+	RevertData() []byte
+}
+
+// RevertWithData owns revert bytes and returns a copy from RevertData.
+type RevertWithData struct {
+	data []byte
+}
+
+func (e *RevertWithData) Error() string {
+	return "execution reverted"
+}
+
+func (e *RevertWithData) RevertData() []byte {
+	return common.CopyBytes(e.data)
+}
+
+// NewRevertData creates a RevertDataCarrier holding a copy of the non-empty bytes.
+// If data is empty, it returns nil.
+func NewRevertData(data []byte) RevertDataCarrier {
+	if len(data) == 0 {
+		return nil
+	}
+	return &RevertWithData{data: common.CopyBytes(data)}
+}
+
+// DomainRevertData returns non-empty revert data from err's own RevertDataCarrier
+// or one along its single-error unwrap chain. Empty carriers and multi-error
+// joins stop traversal; joins with their own non-empty carrier are accepted.
+func DomainRevertData(err error) ([]byte, bool) {
+	for curr := err; curr != nil; curr = errors.Unwrap(curr) {
+		if carrier, ok := curr.(RevertDataCarrier); ok {
+			data := carrier.RevertData()
+			if len(data) == 0 {
+				return nil, false
+			}
+			return common.CopyBytes(data), true
+		}
+	}
+	return nil, false
+}
+
+type estimateGasBudgetError struct{ cause error }
+
+func (e *estimateGasBudgetError) Error() string { return e.cause.Error() }
+func (e *estimateGasBudgetError) Unwrap() error { return e.cause }
+func (e *estimateGasBudgetError) Cause() error  { return e.cause }
+
+// NewEstimateGasBudgetError marks a gas shortfall that rules out the current
+// estimate candidate without ruling out higher candidates. The marker does not
+// identify which gas limit caused the shortfall. It returns nil for a nil cause.
+func NewEstimateGasBudgetError(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &estimateGasBudgetError{cause: cause}
+}
+
+// IsEstimateGasBudgetError recognizes a marked cause through single-error
+// wrappers. A join anywhere in the chain may carry an independent failure.
+func IsEstimateGasBudgetError(err error) bool {
+	marked := false
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err.(type) {
+		case MultiErrorUnwrapper, RevertDataCarrier:
+			return false
+		case *estimateGasBudgetError:
+			marked = true
+		}
+	}
+	return marked
+}

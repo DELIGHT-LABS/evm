@@ -276,7 +276,7 @@ func (s *StateDB) cache() error {
 	// Create and set snapshot store to stateDB
 	snapshotStore := snapshotmulti.NewStore(cms, storeKeys)
 	s.snapshotter = snapshotStore
-	s.cacheCtx = s.cacheCtx.WithMultiStore(snapshotStore)
+	s.cacheCtx = withCacheStore(s.cacheCtx, snapshotStore)
 	s.writeCache = func() {
 		eventsToEmit := s.cacheCtx.EventManager().Events()
 		s.ctx.EventManager().EmitEvents(eventsToEmit)

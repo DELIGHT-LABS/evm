@@ -5,7 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	cmn "github.com/cosmos/evm/precompiles/common"
+	evmtypes "github.com/cosmos/evm/x/vm/types"
 
 	"github.com/cosmos/cosmos-sdk/codec"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
@@ -40,7 +40,7 @@ func TestUpdateClientEmptyClientMessage(t *testing.T) {
 			require.NotPanics(t, func() {
 				bz, callErr = p.UpdateClient(sdk.Context{}, nil, nil, nil, []interface{}{"07-tendermint-0", tc.updateBz})
 			})
-			var carrier cmn.RevertDataCarrier
+			var carrier evmtypes.RevertDataCarrier
 			require.ErrorAs(t, callErr, &carrier)
 			require.Equal(t, ics02ErrorSelector(SolidityErrIBCClientInvalidClientType), carrier.RevertData())
 			require.Nil(t, bz)
