@@ -449,6 +449,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			if err != nil {
 				return true, nil, err
 			}
+			tmpCtx = withViewGasRetry(tmpCtx, gas < hi)
 		}
 		candidate, candidateErr := k.runTxCandidate(tmpCtx, txCandidateInput{
 			msg:       *msg,
@@ -491,17 +492,18 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	if len(msg.Data) == 0 && msg.To != nil {
 		acct := k.GetAccountWithoutBalance(ctx, *msg.To)
 		if acct == nil || !acct.HasCodeHash() {
+			// This optional shortcut may fall back to the actual allowance, but
+			// a shortfall at that allowance must be returned to the caller.
 			failed, _, err := executable(ethparams.TxGas)
-			if hasHooks {
-				if err != nil {
-					return nil, err
+			if err != nil {
+				return nil, err
+			}
+			if !failed {
+				if !hasHooks {
+					return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
 				}
-				if !failed {
-					hi = ethparams.TxGas
-					shortcutSucceeded = true
-				}
-			} else if err == nil && !failed {
-				return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
+				hi = ethparams.TxGas
+				shortcutSucceeded = true
 			}
 		}
 	}

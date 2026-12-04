@@ -237,8 +237,9 @@ func (e *estimateGasBudgetError) Error() string { return e.cause.Error() }
 func (e *estimateGasBudgetError) Unwrap() error { return e.cause }
 func (e *estimateGasBudgetError) Cause() error  { return e.cause }
 
-// NewEstimateGasBudgetError marks work limited by the current transaction gas
-// candidate, not by an independent cap. It returns nil for a nil cause.
+// NewEstimateGasBudgetError marks a gas shortfall that rules out the current
+// estimate candidate without ruling out higher candidates. The marker does not
+// identify which gas limit caused the shortfall. It returns nil for a nil cause.
 func NewEstimateGasBudgetError(cause error) error {
 	if cause == nil {
 		return nil
