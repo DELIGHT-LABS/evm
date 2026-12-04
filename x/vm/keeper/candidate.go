@@ -35,9 +35,8 @@ type txCandidateInput struct {
 // txCandidateResult holds EVM execution results, extended with receipt and hook
 // data during transaction processing.
 type txCandidateResult struct {
-	response                *types.MsgEthereumTxResponse
+	messageResult
 	receipt                 *ethtypes.Receipt
-	rawEVMGas               uint64
 	hookGas                 uint64
 	chargedGas              uint64
 	outOfGas                bool
@@ -90,7 +89,7 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 			}
 		}
 	}
-	response, rawEVMGas, err := k.applyMessageWithConfig(
+	execution, err := k.applyMessageWithConfig(
 		evmCtx,
 		stateDB,
 		input.msg,
@@ -102,14 +101,14 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 		false,
 		input.overrides,
 	)
-	var cause error
+	result := &txCandidateResult{messageResult: execution}
 	if manager, ok := vmtracer.FromContext(evmCtx); ok {
-		cause = manager.ExecutionError()
+		result.cause = manager.ExecutionError()
 	}
-	result := &txCandidateResult{response: response, rawEVMGas: rawEVMGas, cause: cause}
 	if err != nil {
 		return result, err
 	}
+	response := result.response
 	if response == nil {
 		return result, fmt.Errorf("EVM execution returned no response")
 	}

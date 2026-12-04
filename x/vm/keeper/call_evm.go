@@ -112,19 +112,21 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 		}
 	}
 
-	res, err := k.ApplyMessage(callCtx, stateDB, msg, tracingHooks, commit, callFromPrecompile, true)
+	execution, err := k.applyMessage(callCtx, stateDB, msg, tracingHooks, commit, callFromPrecompile, true)
+	res := execution.response
+	if execution.domainCause != nil {
+		err = errorsmod.Wrapf(&domainRejectionError{execution.domainCause}, "%s: %s", res.VmError, types.ErrVMExecution)
+	}
 	if err != nil {
 		if res != nil {
 			ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
 		}
 		return res, res == nil && isIntrinsicGasShortfall(err), err
 	}
-
 	if res.Failed() {
 		k.ResetGasMeterAndConsumeGas(ctx, ctx.GasMeter().Limit())
 		return res, res.VmError == vm.ErrOutOfGas.Error(), errorsmod.Wrap(types.ErrVMExecution, res.VmError)
 	}
-
 	ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
 	return res, false, nil
 }
@@ -167,3 +169,10 @@ func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contr
 	}
 	return res, err
 }
+
+// domainRejectionError unwraps to the original Go error. Cosmos SDK error
+// classification follows Cause instead and must still report ErrVMExecution.
+type domainRejectionError struct{ error }
+
+func (e *domainRejectionError) Unwrap() error { return e.error }
+func (*domainRejectionError) Cause() error    { return types.ErrVMExecution }

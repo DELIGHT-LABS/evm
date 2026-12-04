@@ -282,6 +282,28 @@ func TestEstimateGasRetriesMarkedObserverBudget(t *testing.T) {
 	require.ErrorContains(t, fixture.client.Call(&estimate, "eth_estimateGas", args, fixture.height), "storage unavailable")
 }
 
+func TestPostHookPreservesInnerDomainRevert(t *testing.T) {
+	f := setupCallRPCFixture(t)
+	cause := rpctypes.NewTxRejectError(sdkerrors.ErrOutOfGas, common.FromHex("0xdeadbeef"))
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+		if info.Message.From != f.target {
+			return ctx, nil
+		}
+		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
+		return ctx, &finalizingTrace{Collector: tr.(vmglobal.Collector), failure: cause}
+	})
+	f.hooks.storageHook = func(ctx sdk.Context) {
+		_, f.hooks.failure = f.keeper.CallEVMViewWithData(ctx, f.target, &f.target, nil, nil)
+		require.ErrorIs(t, f.hooks.failure, cause)
+		require.ErrorIs(t, f.hooks.failure, sdkerrors.ErrOutOfGas)
+	}
+	var output hexutil.Bytes
+	err := f.client.Call(&output, "eth_call", vmtypes.TransactionArgs{To: &f.target}, f.height)
+	var revert rpc.DataError
+	require.ErrorAs(t, err, &revert)
+	require.Equal(t, "0xdeadbeef", revert.ErrorData())
+}
+
 func TestCallRPCsPreservePostProcessingOutcome(t *testing.T) {
 	fixture := setupCallRPCFixture(t)
 	ctx, keeper, target, hooks := fixture.ctx, fixture.keeper, fixture.target, fixture.hooks
