@@ -1,7 +1,6 @@
 package keeper
 
 import (
-	"errors"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -12,7 +11,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/cosmos/evm/server/config"
 	evmtrace "github.com/cosmos/evm/trace"
 	evmante "github.com/cosmos/evm/x/vm/ante"
 	"github.com/cosmos/evm/x/vm/statedb"
@@ -56,10 +54,13 @@ func (k Keeper) CallEVM(ctx sdk.Context, stateDB *statedb.StateDB, abi abi.ABI, 
 // Note: if you call this from a precompile context, ensure that
 // you use the existing stateDB.
 func (k Keeper) CallEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int) (_ *types.MsgEthereumTxResponse, err error) {
-	return k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil)
+	res, _, err := k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil)
+	return res, err
 }
 
-func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int, viewNonce *uint64) (_ *types.MsgEthereumTxResponse, err error) {
+// gasShortfall distinguishes an execution limited by gas from a Go error
+// returned alongside a partial (possibly out-of-gas) response.
+func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int, viewNonce *uint64) (_ *types.MsgEthereumTxResponse, gasShortfall bool, err error) {
 	contractAddr := ""
 	if contract != nil {
 		contractAddr = contract.Hex()
@@ -71,15 +72,6 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 		attribute.Int("data_size", len(data)),
 	))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
-	gasLimit := config.DefaultGasCap
-	if gasCap != nil && gasCap.Sign() > 0 {
-		if gasCap.BitLen() <= 64 {
-			provided := gasCap.Uint64()
-			if provided < gasLimit {
-				gasLimit = provided
-			}
-		}
-	}
 	callCtx := ctx
 	if !callFromPrecompile {
 		callCtx = evmante.BuildEvmExecutionCtx(ctx)
@@ -90,15 +82,11 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 	} else {
 		nonce, err = k.accountKeeper.GetSequence(callCtx, from.Bytes())
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
-	// Cap the gas limit of this internal EVM call by the gas remaining on the
-	// transaction's Cosmos gas meter.
-	if remaining := ctx.GasMeter().GasRemaining(); remaining < gasLimit {
-		gasLimit = remaining
-	}
+	gasLimit := calculateCallGasLimit(ctx.GasMeter().GasRemaining(), gasCap)
 
 	msg := core.Message{
 		From:       from,
@@ -129,33 +117,27 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 		if res != nil {
 			ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
 		}
-		return res, err
+		return res, res == nil && isIntrinsicGasShortfall(err), err
 	}
 
 	if res.Failed() {
 		k.ResetGasMeterAndConsumeGas(ctx, ctx.GasMeter().Limit())
-		return res, errorsmod.Wrap(types.ErrVMExecution, res.VmError)
+		return res, res.VmError == vm.ErrOutOfGas.Error(), errorsmod.Wrap(types.ErrVMExecution, res.VmError)
 	}
 
 	ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
-
-	return res, nil
+	return res, false, nil
 }
 
 // CallEVMViewWithData performs an isolated, non-committing EVM call and caps the
 // execution at the caller's remaining gas. It charges actual EVM execution gas
 // back to the caller, or the remaining parent budget when that budget causes OOG.
 func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contract *common.Address, data []byte, gasCap *big.Int) (_ *types.MsgEthereumTxResponse, err error) {
-	remainingGas := ctx.GasMeter().GasRemaining()
-	if remainingGas == 0 {
-		return nil, errorsmod.Wrap(sdkerrors.ErrOutOfGas, "no gas remaining for EVM view call")
+	remainingGas, err := RemainingEVMViewGas(ctx)
+	if err != nil {
+		return nil, err
 	}
-
-	effectiveGasCap := new(big.Int).SetUint64(min(remainingGas, config.DefaultGasCap))
-	if gasCap != nil && gasCap.Sign() > 0 && gasCap.Cmp(effectiveGasCap) < 0 {
-		effectiveGasCap.Set(gasCap)
-	}
-	limitedByParent := effectiveGasCap.IsUint64() && effectiveGasCap.Uint64() == remainingGas
+	limit := calculateCallGasLimit(remainingGas, gasCap)
 
 	execCtx := vmtracer.WithoutManager(buildTraceCtx(ctx, remainingGas))
 	live := evmViewStateFromContext(execCtx)
@@ -172,21 +154,16 @@ func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contr
 		viewNonce = &nonce
 	}
 
-	res, err := k.callEVMWithData(execCtx, stateDB, from, contract, data, false, false, effectiveGasCap, viewNonce)
-	if err != nil {
-		parentOutOfGas := limitedByParent &&
-			(res != nil && res.VmError == vm.ErrOutOfGas.Error() ||
-				res == nil && (errors.Is(err, core.ErrIntrinsicGas) || errors.Is(err, core.ErrFloorDataGas)))
-		if parentOutOfGas {
-			ctx.GasMeter().ConsumeGas(remainingGas, "apply evm message")
-			return res, errorsmod.Wrap(sdkerrors.ErrOutOfGas, err.Error())
-		}
-		if res != nil {
-			ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
-		}
-		return res, err
+	res, gasShortfall, err := k.callEVMWithData(execCtx, stateDB, from, contract, data, false, false, new(big.Int).SetUint64(limit), viewNonce)
+	if gasShortfall && limit == remainingGas {
+		ctx.GasMeter().ConsumeGas(remainingGas, "apply evm message")
+		return res, wrapViewOutOfGas(ctx, errorsmod.Wrap(sdkerrors.ErrOutOfGas, err.Error()))
 	}
-
-	ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
-	return res, nil
+	if res != nil {
+		ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
+	}
+	if gasShortfall {
+		err = wrapViewOutOfGas(ctx, err)
+	}
+	return res, err
 }

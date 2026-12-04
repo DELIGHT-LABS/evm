@@ -19,3 +19,19 @@ func evmViewStateFromContext(ctx sdk.Context) *statedb.StateDB {
 	live, _ := ctx.Value(evmViewStateKey{}).(*statedb.StateDB)
 	return live
 }
+
+type viewGasRetryKey struct{}
+
+// Only estimate probes set this key: false preserves the upper bound's failure,
+// while true lets a view gas shortfall rule out just the current probe.
+func withViewGasRetry(ctx sdk.Context, allowViewGasRetry bool) sdk.Context {
+	return ctx.WithValue(viewGasRetryKey{}, allowViewGasRetry)
+}
+
+func viewGasRetryFromContext(ctx sdk.Context) (allowViewGasRetry, estimating bool) {
+	if ctx.Context() == nil {
+		return false, false
+	}
+	allowViewGasRetry, estimating = ctx.Value(viewGasRetryKey{}).(bool)
+	return allowViewGasRetry, estimating
+}

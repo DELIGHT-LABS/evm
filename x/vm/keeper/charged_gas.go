@@ -66,7 +66,8 @@ func executePostTxHooks(ctx sdk.Context, gasLimit uint64, run func(sdk.Context) 
 	}()
 
 	err = run(hookCtx)
-	if errors.Is(err, sdkerrors.ErrOutOfGas) {
+	var viewErr viewOutOfGasError
+	if errors.Is(err, sdkerrors.ErrOutOfGas) && !errors.As(err, &viewErr) {
 		gasUsed = gasLimit
 		err = nil
 		outOfGas = true

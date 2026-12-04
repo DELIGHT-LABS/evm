@@ -31,6 +31,10 @@
 //     Native keepers read the callback's SDK branch; opening the view does
 //     not flush pending EVM balances into it. The binding is synchronous and
 //     is not inherited. This is not STATICCALL: view writes are discarded.
+//     Pass nil for the gas cap unless the getter has its own independent limit.
+//     A view gas shortfall below a successful estimate rules out that probe,
+//     not the transaction. At the upper bound the original failure is preserved.
+//     Before metered SDK setup, getters can check keeper.RemainingEVMViewGas.
 //   - EthCall, EstimateGas, TraceCall, TraceTx, and TraceBlock for query and debug
 //     execution. Gas-estimation candidates and replayed transactions each get
 //     their own manager. Debug tracers are preserved as the manager's base hooks.
