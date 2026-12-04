@@ -26,6 +26,7 @@ import (
 	vmglobal "github.com/cosmos/evm/x/vm/tracer/global"
 	vmtypes "github.com/cosmos/evm/x/vm/types"
 
+	errorsmod "cosmossdk.io/errors"
 	sdkmath "cosmossdk.io/math"
 
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
@@ -588,29 +589,59 @@ func TestHistoricalPolicyTrace(t *testing.T) {
 		require.Equal(t, []byte{0xde, 0xad}, response.Ret)
 		require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.Hash{}))
 	})
-	t.Run("committing internal call rejects failed outcome and consumes full meter", func(t *testing.T) {
+	t.Run("committing internal call charges by failure origin", func(t *testing.T) {
 		ctx, _ := newCase(ctx)
-		state := stateAt(ctx)
-		state.SetCode(target, common.FromHex("0x600160005500"), tracing.CodeChangeUnspecified)
-		require.NoError(t, state.Commit())
 		sender := crypto.PubkeyToAddress(key.PublicKey)
-		coins := sdk.NewCoins(sdk.NewCoin(nw.GetBaseDenom(), sdkmath.NewInt(1)))
-		bank := nw.App.GetBankKeeper()
-		require.NoError(t, bank.MintCoins(ctx, vmtypes.ModuleName, coins))
-		require.NoError(t, bank.SendCoinsFromModuleToAccount(ctx, vmtypes.ModuleName, sdk.AccAddress(sender.Bytes()), coins))
-		failure = traceDenial{}
-		callCtx := ctx.WithGasMeter(storetypes.NewGasMeter(10000000))
-		stateDB := statedb.New(callCtx, keeper, statedb.NewEmptyTxConfig())
-		response, err := keeper.CallEVMWithData(callCtx, stateDB, sender, &target, nil, true, false, big.NewInt(200000))
-		require.ErrorIs(t, err, vmtypes.ErrVMExecution)
-		require.ErrorContains(t, err, "execution reverted")
-		require.NotNil(t, response)
-		require.True(t, response.Failed())
-		require.Equal(t, "execution reverted", response.VmError)
-		require.Equal(t, []byte{0xde, 0xad}, response.Ret)
-		require.Positive(t, response.GasUsed)
-		require.Equal(t, callCtx.GasMeter().Limit(), callCtx.GasMeter().GasConsumed())
-		require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.Hash{}))
+		accounts := nw.App.GetAccountKeeper()
+		accounts.SetAccount(ctx, accounts.NewAccountWithAddress(ctx, sender.Bytes()))
+		const revertDead = "61dead6000526002601efd"
+		denial := fmt.Errorf("policy check: %w", traceDenial{})
+		for _, tc := range []struct {
+			name, suffix string
+			denial       error
+		}{
+			{"domain denial", "00", denial},
+			{"contract revert", revertDead, nil},
+			{"domain denial over contract revert", revertDead, denial},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, _ := newCase(ctx)
+				state := stateAt(ctx)
+				state.SetCode(target, common.FromHex("0x6001600055"+tc.suffix), tracing.CodeChangeUnspecified)
+				require.NoError(t, state.Commit())
+				failure = tc.denial
+				callCtx := ctx.WithGasMeter(storetypes.NewGasMeter(10_000_000))
+				meter := callCtx.GasMeter()
+				meter.ConsumeGas(731, "prior SDK work")
+				before := meter.GasConsumed()
+				response, err := keeper.CallEVMWithData(callCtx, stateAt(callCtx), sender, &target, nil, true, false, big.NewInt(200_000))
+				require.ErrorIs(t, err, vmtypes.ErrVMExecution)
+				require.ErrorContains(t, err, "execution reverted")
+				space, code, _ := errorsmod.ABCIInfo(err, false)
+				require.Equal(t, vmtypes.ErrVMExecution.Codespace(), space)
+				require.Equal(t, vmtypes.ErrVMExecution.ABCICode(), code)
+				require.NotNil(t, response)
+				require.True(t, response.Failed())
+				require.Equal(t, "execution reverted", response.VmError)
+				require.Equal(t, []byte{0xde, 0xad}, response.Ret)
+				require.Positive(t, response.GasUsed)
+				require.Less(t, response.GasUsed, uint64(200_000))
+				if tc.denial == nil {
+					require.NotErrorIs(t, err, denial)
+					require.Equal(t, meter.Limit(), meter.GasConsumed())
+				} else {
+					require.ErrorIs(t, err, tc.denial)
+					var typed traceDenial
+					require.ErrorAs(t, err, &typed)
+					require.ErrorContains(t, err, tc.denial.Error())
+					data, ok := vmtypes.DomainRevertData(err)
+					require.True(t, ok)
+					require.Equal(t, response.Ret, data)
+					require.Equal(t, response.GasUsed, meter.GasConsumed()-before)
+				}
+				require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.Hash{}))
+			})
+		}
 	})
 	t.Run("VM error takes priority over later Go error at tx end", func(t *testing.T) {
 		ctx, _ := newCase(ctx)
