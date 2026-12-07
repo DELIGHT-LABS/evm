@@ -77,11 +77,11 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 			}
 			spenderEVMAddr, ok := addressToEVM(spenderAddr)
 			if !ok {
-				continue
+				break
 			}
 			if bh.bankKeeper.BlockedAddr(spenderAddr) {
 				// Bypass blocked addresses
-				continue
+				break
 			}
 
 			amount, err := ParseAmount(event)
@@ -98,11 +98,11 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 			}
 			receiverEVMAddr, ok := addressToEVM(receiverAddr)
 			if !ok {
-				continue
+				break
 			}
 			if bh.bankKeeper.BlockedAddr(receiverAddr) {
 				// Bypass blocked addresses
-				continue
+				break
 			}
 
 			amount, err := ParseAmount(event)
@@ -111,11 +111,9 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 			}
 
 			stateDB.AddBalance(receiverEVMAddr, amount, tracing.BalanceChangeUnspecified)
-
-		default:
-			// Non-balance events are already marked as processed above
-			continue
 		}
+
+		stateDB.MarkEventProcessed(eventIdx)
 	}
 
 	return nil
