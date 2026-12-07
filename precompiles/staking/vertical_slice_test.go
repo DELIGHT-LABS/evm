@@ -20,14 +20,20 @@ import (
 	precompiletest "github.com/cosmos/evm/precompiles/testutil"
 	vmtypes "github.com/cosmos/evm/x/vm/types"
 
+	"cosmossdk.io/core/address"
 	"cosmossdk.io/log/v2"
 
+	addresscodec "github.com/cosmos/cosmos-sdk/codec/address"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 )
 
 type stakingKeeperStub struct{ bondDenom string }
+
+func (stakingKeeperStub) ValidatorAddressCodec() address.Codec {
+	return addresscodec.NewBech32Codec(sdk.Bech32PrefixValAddr)
+}
 
 func (k stakingKeeperStub) BondDenom(context.Context) (string, error)   { return k.bondDenom, nil }
 func (stakingKeeperStub) MaxValidators(context.Context) (uint32, error) { return 0, nil }

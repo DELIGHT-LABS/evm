@@ -293,6 +293,7 @@ func TestSetupABIDecodedSizeLimit(t *testing.T) {
 		`{"inputs":[{"internalType":"string[][]","name":"values","type":"string[][]"}],"name":"nested","outputs":[],"stateMutability":"nonpayable","type":"function"}]`
 	testABI, err := abi.JSON(strings.NewReader(abiJSON))
 	require.NoError(t, err)
+	testABI.Errors = SharedErrorABI.Errors
 	isTx := func(*abi.Method) bool { return false }
 
 	pack := func(method string, args ...interface{}) []byte {
@@ -389,7 +390,7 @@ func TestSetupABIDecodedSizeLimit(t *testing.T) {
 			name:   "tuple array heads aliasing one tail",
 			method: "fundCommunityPool",
 			input:  aliasedCoins,
-			expErr: "cumulative decoded size exceeds encoded input size",
+			expErr: "abi: cumulative decoded size exceeds encoded input size",
 		},
 		{
 			name:   "tuple array heads with distinct tails",
@@ -441,7 +442,7 @@ func TestSetupABIDecodedSizeLimit(t *testing.T) {
 			name:   "nested string arrays aliasing one inner array",
 			method: "nested",
 			input:  aliasedNested,
-			expErr: "cumulative decoded size exceeds encoded input size",
+			expErr: "abi: cumulative decoded size exceeds encoded input size",
 		},
 	}
 
@@ -450,7 +451,10 @@ func TestSetupABIDecodedSizeLimit(t *testing.T) {
 			input := append(append([]byte{}, testABI.Methods[tc.method].ID...), tc.input...)
 			method, args, err := SetupABI(testABI, &vm.Contract{Input: input}, false, isTx)
 			if tc.expErr != "" {
-				require.ErrorContains(t, err, tc.expErr)
+				var carrier RevertDataCarrier
+				require.ErrorAs(t, err, &carrier)
+				expected := NewRevertWithSolidityError(testABI, SolidityErrABISetupFailed, tc.expErr)
+				require.Equal(t, expected.(RevertDataCarrier).RevertData(), carrier.RevertData())
 				return
 			}
 			require.NoError(t, err)
