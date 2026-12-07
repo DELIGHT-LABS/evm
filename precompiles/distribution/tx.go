@@ -67,10 +67,11 @@ func (p *Precompile) ClaimRewards(
 	totalCoins := sdk.Coins{}
 	for _, validator := range res.Validators {
 		// Convert the validator operator address into an ValAddress
-		valAddr, err := sdk.ValAddressFromBech32(validator.OperatorAddress)
+		valAddrBz, err := p.stakingKeeper.ValidatorAddressCodec().StringToBytes(validator.OperatorAddress)
 		if err != nil {
 			return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrInvalidAddress, validator.OperatorAddress)
 		}
+		valAddr := sdk.ValAddress(valAddrBz)
 
 		// Withdraw the rewards for each validator address
 		coins, err := p.distributionKeeper.WithdrawDelegationRewards(ctx, delegatorAddr.Bytes(), valAddr)

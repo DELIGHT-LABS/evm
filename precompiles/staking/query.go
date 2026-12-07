@@ -113,7 +113,7 @@ func (p Precompile) Validator(
 		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, ValidatorMethod, err, nil).Err
 	}
 
-	validatorInfo := NewValidatorInfoFromResponse(res.Validator)
+	validatorInfo := NewValidatorInfoFromResponseWithCodec(res.Validator, p.stakingKeeper.ValidatorAddressCodec())
 
 	return method.Outputs.Pack(validatorInfo)
 }
@@ -135,7 +135,7 @@ func (p Precompile) Validators(
 		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, ValidatorsMethod, err, nil).Err
 	}
 
-	out := new(ValidatorsOutput).FromResponse(res)
+	out := new(ValidatorsOutput).FromResponseWithCodec(res, p.stakingKeeper.ValidatorAddressCodec())
 
 	return out.Pack(method.Outputs)
 }
