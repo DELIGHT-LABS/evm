@@ -1,6 +1,7 @@
 package gov
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -111,6 +112,11 @@ type TallyResultData struct {
 	NoWithVeto string
 }
 
+// Decoder error text can vary across validators, so keep the revert data fixed.
+func invalidProposalMessage(index int) error {
+	return cmn.NewRevertWithSolidityError(ABI, SolidityErrInvalidProposalJSON, SubmitProposalMethod, fmt.Sprintf("message %d: invalid proposal message", index))
+}
+
 // NewMsgSubmitProposal constructs a MsgSubmitProposal.
 // args: [proposerAddress, jsonBlob, []cmn.CoinInput deposit]
 func NewMsgSubmitProposal(args []interface{}, cdc codec.Codec, addrCdc address.Codec) (*govv1.MsgSubmitProposal, common.Address, error) {
@@ -162,9 +168,13 @@ func NewMsgSubmitProposal(args []interface{}, cdc codec.Codec, addrCdc address.C
 	// 2. Decode each message
 	msgs := make([]sdk.Msg, len(prop.Messages))
 	for i, m := range prop.Messages {
+		// Require canonical JSON, since jsonpb resolves multiple set oneof members nondeterministically.
 		var msg sdk.Msg
 		if err := cdc.UnmarshalInterfaceJSON(m, &msg); err != nil {
-			return nil, emptyAddr, cmn.NewRevertWithSolidityError(ABI, SolidityErrInvalidProposalJSON, SubmitProposalMethod, fmt.Sprintf("message %d: %v", i, err))
+			return nil, emptyAddr, invalidProposalMessage(i)
+		}
+		if bz, err := cdc.MarshalInterfaceJSON(msg); err != nil || !bytes.Equal(bz, m) {
+			return nil, emptyAddr, invalidProposalMessage(i)
 		}
 		msgs[i] = msg
 	}
