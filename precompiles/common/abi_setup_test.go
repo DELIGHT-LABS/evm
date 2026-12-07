@@ -65,12 +65,12 @@ func setupTargets() []setupTarget {
 func TestStatefulABISetupEntrypoints(t *testing.T) {
 	for _, target := range setupTargets() {
 		t.Run(target.name, func(t *testing.T) {
-			malformed := target.api.Methods[target.query].ID
+			method := target.api.Methods[target.query]
+			missingArgsErr := cmn.CheckABIInputSize(method.Inputs, nil)
+			require.Error(t, missingArgsErr)
 			unknown := []byte{0xff, 0xff, 0xff, 0xff}
 			_, unknownErr := target.api.MethodById(unknown)
 			require.Error(t, unknownErr)
-			_, malformedErr := target.api.Methods[target.query].Inputs.Unpack(nil)
-			require.Error(t, malformedErr)
 			cases := []struct {
 				input  []byte
 				reason string
@@ -80,7 +80,7 @@ func TestStatefulABISetupEntrypoints(t *testing.T) {
 				{[]byte{1, 2}, vm.ErrExecutionReverted.Error()},
 				{[]byte{1, 2, 3}, vm.ErrExecutionReverted.Error()},
 				{unknown, unknownErr.Error()},
-				{malformed, malformedErr.Error()},
+				{method.ID, missingArgsErr.Error()},
 			}
 			for index, tc := range cases {
 				if index < len(cases)-1 && target.api.HasFallback() {
