@@ -2,7 +2,11 @@
 ARG IMG_TAG=latest
 
 # Compile the evmd binary
+<<<<<<< HEAD
 FROM golang:1.24-alpine AS evmd-builder
+=======
+FROM golang:1.26-alpine AS evmd-builder
+>>>>>>> cb97cd5 (ci: use Go 1.26 for the XPLA evmd localnet builder)
 WORKDIR /work
 ENV PACKAGES="curl build-base git bash file linux-headers eudev-dev"
 RUN apk add --no-cache $PACKAGES
