@@ -34,10 +34,11 @@ pull_request_rules:
     actions:
       queue:
 
-  - name: sync merged main-delight PRs to chain branches
+  - name: backport merged main-delight patches to chain branches
     conditions:
       - "base = main-delight"
       - merged
+      - "-label = kind/upstream-sync"
       - "-mergify-configuration-changed"
     actions:
       backport:
