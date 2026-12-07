@@ -10,6 +10,7 @@ import (
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/cosmos/evm/contracts"
+	"github.com/cosmos/evm/testutil/integration/evm/utils"
 	"github.com/cosmos/evm/x/vm/keeper"
 	"github.com/cosmos/evm/x/vm/statedb"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
@@ -222,7 +223,7 @@ func (s *KeeperTestSuite) TestPostTxProcessingFailureLogReversion() {
 	msg := tx.GetMsgs()[0].(*types.MsgEthereumTx)
 
 	// Execute transaction - should fail in PostTxProcessing
-	res, err := k.EthereumTx(ctx, msg)
+	res, err := utils.ExecuteAnteVerifiedEthereumTx(ctx, k, msg)
 
 	// Verify the transaction execution itself doesn't error, but PostTxProcessing fails
 	s.Require().NoError(err, "EthereumTx should not return error")
