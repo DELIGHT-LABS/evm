@@ -31,7 +31,7 @@ func TestMsgEthereumTxDispatchedByAnotherMsg(t *testing.T) {
 	// exposes through an interface.
 	var evmdApp *evmd.EVMD
 
-	createCapturedEvmd := func(chainID string, evmChainID uint64, baseAppOptions ...func(*baseapp.BaseApp)) evm.EvmApp {
+	createCapturedEvmd := func(chainID string, evmChainID uint64, baseAppOptions ...func(*baseapp.BaseApp)) evm.IntegrationNetworkApp {
 		createdApp := CreateEvmd(chainID, evmChainID, baseAppOptions...)
 		evmdApp = createdApp.(*evmd.EVMD)
 
