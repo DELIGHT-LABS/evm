@@ -6,21 +6,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/stretchr/testify/suite"
 
 	abci "github.com/cometbft/cometbft/abci/types"
 
 	"github.com/cosmos/evm/evmd"
 	"github.com/cosmos/evm/evmd/tests/integration"
+	cmn "github.com/cosmos/evm/precompiles/common"
 	"github.com/cosmos/evm/precompiles/ics02"
 	evmibctesting "github.com/cosmos/evm/testutil/ibc"
 	"github.com/cosmos/gogoproto/proto"
 	clienttypes "github.com/cosmos/ibc-go/v11/modules/core/02-client/types"
+	clientv2types "github.com/cosmos/ibc-go/v11/modules/core/02-client/v2/types"
 	commitmenttypesv2 "github.com/cosmos/ibc-go/v11/modules/core/23-commitment/types/v2"
 	ibchost "github.com/cosmos/ibc-go/v11/modules/core/24-host"
 	ibcexported "github.com/cosmos/ibc-go/v11/modules/core/exported"
 	ibctm "github.com/cosmos/ibc-go/v11/modules/light-clients/07-tendermint"
 	ibctesting "github.com/cosmos/ibc-go/v11/testing"
+
+	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 type ICS02ClientTestSuite struct {
@@ -49,11 +54,13 @@ func (s *ICS02ClientTestSuite) SetupTest() {
 	s.chainAPrecompile = ics02.NewPrecompile(
 		evmAppA.AppCodec(),
 		evmAppA.IBCKeeper.ClientKeeper,
+		evmAppA.IBCKeeper.ClientV2Keeper,
 	)
 	evmAppB := s.chainB.App.(*evmd.EVMD)
 	s.chainBPrecompile = ics02.NewPrecompile(
 		evmAppA.AppCodec(),
 		evmAppB.IBCKeeper.ClientKeeper,
+		evmAppB.IBCKeeper.ClientV2Keeper,
 	)
 }
 
@@ -333,6 +340,41 @@ func (s *ICS02ClientTestSuite) TestUpdateClient() {
 				expErr = true
 			},
 		},
+		{
+			name: "failure: relayer not in allowlist",
+			malleate: func() {
+				clientID := ibctesting.FirstClientID
+				// restrict the client to a relayer that is not the tx sender
+				allowedRelayer := sdk.AccAddress("allowed-relayer-address")
+				evmAppA := s.chainA.App.(*evmd.EVMD)
+				evmAppA.IBCKeeper.ClientV2Keeper.SetConfig(
+					s.chainA.GetContext(),
+					clientID,
+					clientv2types.NewConfig(allowedRelayer.String()),
+				)
+
+				// == construct update header ==
+				s.chainB.Coordinator.CommitBlock(s.chainB, s.chainA)
+				trustedHeight := evmAppA.IBCKeeper.ClientKeeper.GetClientLatestHeight(
+					s.chainA.GetContext(),
+					clientID,
+				)
+				header, err := s.pathBToA.EndpointA.Chain.IBCClientHeader(s.pathBToA.EndpointA.Chain.LatestCommittedHeader, trustedHeight)
+				s.Require().NoError(err)
+
+				anyHeader, err := clienttypes.PackClientMessage(header)
+				s.Require().NoError(err)
+
+				updateBz, err := anyHeader.Marshal()
+				s.Require().NoError(err)
+
+				calldata, err = s.chainAPrecompile.Pack(ics02.UpdateClientMethod, clientID, updateBz)
+				s.Require().NoError(err)
+				// ====
+
+				expErr = true
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -369,6 +411,85 @@ func (s *ICS02ClientTestSuite) TestUpdateClient() {
 			s.Require().Equal(expResult, res)
 		})
 	}
+}
+
+func (s *ICS02ClientTestSuite) TestUpdateFrozenClientReturnsConcreteErrorAndRollsBack() {
+	clientID := ibctesting.FirstClientID
+	evmAppA := s.chainA.App.(*evmd.EVMD)
+	clientKeeper := evmAppA.IBCKeeper.ClientKeeper
+	ctx := s.chainA.GetContext()
+
+	clientState, found := clientKeeper.GetClientState(ctx, clientID)
+	s.Require().True(found)
+	tendermintClientState, ok := clientState.(*ibctm.ClientState)
+	s.Require().True(ok)
+	tendermintClientState.FrozenHeight = clienttypes.NewHeight(0, 1)
+	clientKeeper.SetClientState(ctx, clientID, tendermintClientState)
+
+	beforeClientState, found := clientKeeper.GetClientState(ctx, clientID)
+	s.Require().True(found)
+	beforeClientStateBz, err := proto.Marshal(beforeClientState)
+	s.Require().NoError(err)
+	beforeLatestHeight := clientKeeper.GetClientLatestHeight(ctx, clientID)
+	s.Require().Equal(ibcexported.Frozen, clientKeeper.GetClientStatus(ctx, clientID))
+
+	s.chainB.Coordinator.CommitBlock(s.chainB, s.chainA)
+	header, err := s.pathBToA.EndpointA.Chain.IBCClientHeader(
+		s.pathBToA.EndpointA.Chain.LatestCommittedHeader,
+		beforeLatestHeight,
+	)
+	s.Require().NoError(err)
+	anyHeader, err := clienttypes.PackClientMessage(header)
+	s.Require().NoError(err)
+	updateBz, err := anyHeader.Marshal()
+	s.Require().NoError(err)
+	calldata, err := s.chainAPrecompile.Pack(ics02.UpdateClientMethod, clientID, updateBz)
+	s.Require().NoError(err)
+
+	senderIdx := 1
+	senderAccount := s.chainA.SenderAccounts[senderIdx]
+	_, _, resp, err := s.chainA.SendEvmTx(
+		senderAccount,
+		senderIdx,
+		s.chainAPrecompile.Address(),
+		big.NewInt(0),
+		calldata,
+		500_000,
+	)
+	s.Require().Error(err)
+	s.Require().ErrorContains(err, vm.ErrExecutionReverted.Error())
+	s.Require().NotNil(resp)
+	s.Require().Equal(vm.ErrExecutionReverted.Error(), resp.VmError)
+	s.Require().GreaterOrEqual(len(resp.Ret), 4)
+
+	expectedDefinition := ics02.ABI.Errors[ics02.SolidityErrIBCClientNotActive]
+	s.Require().Equal(expectedDefinition.ID[:4], resp.Ret[:4])
+	var selector [4]byte
+	copy(selector[:], resp.Ret[:4])
+	parsedDefinition, err := ics02.ABI.ErrorByID(selector)
+	s.Require().NoError(err)
+	s.Require().Equal(ics02.SolidityErrIBCClientNotActive, parsedDefinition.Name)
+	parsedArgs, err := parsedDefinition.Unpack(resp.Ret)
+	s.Require().NoError(err)
+	s.Require().Empty(parsedArgs)
+
+	for _, fallback := range []string{
+		cmn.SolidityErrMsgServerFailed,
+		cmn.SolidityErrQueryFailed,
+		cmn.SolidityErrUnmappedCosmosError,
+	} {
+		fallbackDefinition := ics02.ABI.Errors[fallback]
+		s.Require().NotEqual(fallbackDefinition.ID[:4], resp.Ret[:4])
+	}
+
+	afterCtx := s.chainA.GetContext()
+	afterClientState, found := clientKeeper.GetClientState(afterCtx, clientID)
+	s.Require().True(found)
+	afterClientStateBz, err := proto.Marshal(afterClientState)
+	s.Require().NoError(err)
+	s.Require().Equal(beforeClientStateBz, afterClientStateBz)
+	s.Require().Equal(beforeLatestHeight, clientKeeper.GetClientLatestHeight(afterCtx, clientID))
+	s.Require().Equal(ibcexported.Frozen, clientKeeper.GetClientStatus(afterCtx, clientID))
 }
 
 func (s *ICS02ClientTestSuite) TestVerifyMembership() {

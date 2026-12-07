@@ -14,6 +14,7 @@ import (
 	"github.com/cosmos/evm/precompiles/testutil"
 	chainutil "github.com/cosmos/evm/testutil"
 	testconstants "github.com/cosmos/evm/testutil/constants"
+	"github.com/cosmos/evm/testutil/integration/evm/utils"
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 
 	"cosmossdk.io/math"
@@ -75,11 +76,11 @@ func (s *PrecompileTestSuite) TestRun() {
 		err error
 	)
 	testcases := []struct {
-		name        string
-		malleate    func() (common.Address, []byte)
-		readOnly    bool
-		expPass     bool
-		errContains string
+		name     string
+		malleate func() (common.Address, []byte)
+		readOnly bool
+		expPass  bool
+		wantErr  error
 	}{
 		{
 			name: "pass - set withdraw address transaction",
@@ -290,7 +291,7 @@ func (s *PrecompileTestSuite) TestRun() {
 			} else {
 				s.Require().Error(err, "expected error to be returned when running the precompile")
 				s.Require().Nil(bz, "expected returned bytes to be nil")
-				s.Require().ErrorContains(err, tc.errContains)
+				testutil.RequireExactError(s.T(), err, tc.wantErr)
 			}
 		})
 	}
@@ -302,10 +303,10 @@ func (s *PrecompileTestSuite) TestCMS() {
 		err error
 	)
 	testcases := []struct {
-		name        string
-		malleate    func() (common.Address, []byte)
-		expPass     bool
-		errContains string
+		name     string
+		malleate func() (common.Address, []byte)
+		expPass  bool
+		wantErr  error
 	}{
 		{
 			name: "pass - set withdraw address transaction",
@@ -499,7 +500,7 @@ func (s *PrecompileTestSuite) TestCMS() {
 			signedMsg, err := s.factory.SignMsgEthereumTx(s.keyring.GetPrivKey(0), msgEthereumTx)
 			s.Require().NoError(err, "failed to sign Ethereum message")
 
-			resp, err := s.network.App.GetEVMKeeper().EthereumTx(ctx, &signedMsg)
+			resp, err := utils.ExecuteAnteVerifiedEthereumTx(ctx, s.network.App.GetEVMKeeper(), &signedMsg)
 
 			// Check results
 			if tc.expPass {
@@ -513,7 +514,7 @@ func (s *PrecompileTestSuite) TestCMS() {
 			} else {
 				s.Require().Error(err, "expected error to be returned when running the precompile")
 				s.Require().Nil(resp.Ret, "expected returned bytes to be nil")
-				s.Require().ErrorContains(err, tc.errContains)
+				testutil.RequireExactError(s.T(), err, tc.wantErr)
 				// NOTES: After stack-based snapshot mechanism is added for precompile call,
 				// CacheMultiStore.Write() is not called when tx fails.
 				testutil.ValidateWrites(s.T(), cms, 0)

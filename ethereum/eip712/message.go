@@ -1,7 +1,9 @@
 package eip712
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -29,6 +31,11 @@ func createEIP712MessagePayload(data []byte) (eip712MessagePayload, error) {
 		return eip712MessagePayload{}, err
 	}
 
+	basicPayload, err = stringifyJSONMsgFields(basicPayload)
+	if err != nil {
+		return eip712MessagePayload{}, errorsmod.Wrap(err, "failed to stringify JSON message fields")
+	}
+
 	payload, numPayloadMsgs, err := FlattenPayloadMessages(basicPayload)
 	if err != nil {
 		return eip712MessagePayload{}, errorsmod.Wrap(err, "failed to flatten payload JSON messages")
@@ -46,6 +53,92 @@ func createEIP712MessagePayload(data []byte) (eip712MessagePayload, error) {
 	}
 
 	return messagePayload, nil
+}
+
+// stringifyJSONMsgFields converts object- and array-valued "msg" fields to
+// strings. Message fields conventionally contain opaque JSON
+// whose runtime shape cannot be represented by a stable EIP-712 type.
+// Existing string values are left alone so ordinary
+// string fields and already-stringified JSON are not changed.
+//
+// The conversion only affects the derived EIP-712 payload. The protobuf
+// transaction still contains the original value used during execution.
+//
+// The output is built in a single pass, so the conversion is linear in the size
+// of the payload rather than rewriting the whole document once per nested value.
+func stringifyJSONMsgFields(value gjson.Result) (gjson.Result, error) {
+	if !value.IsObject() && !value.IsArray() {
+		return value, nil
+	}
+
+	var builder strings.Builder
+	builder.Grow(len(value.Raw))
+	if err := writeStringifiedJSONMsgFields(&builder, value); err != nil {
+		return gjson.Result{}, err
+	}
+
+	return gjson.Parse(builder.String()), nil
+}
+
+// writeStringifiedJSONMsgFields writes the JSON object or array value to
+// builder with its "msg" fields stringified. Nested objects and arrays are
+// spliced in place of their original raw value, so all other bytes (including
+// formatting) are copied unchanged.
+func writeStringifiedJSONMsgFields(builder *strings.Builder, value gjson.Result) error {
+	raw := value.Raw
+	cursor := 0
+
+	var iterationErr error
+	value.ForEach(func(key, child gjson.Result) bool {
+		if !child.IsObject() && !child.IsArray() {
+			return true
+		}
+
+		start := child.Index - value.Index
+		end := start + len(child.Raw)
+		if start < cursor || end > len(raw) || raw[start:end] != child.Raw {
+			iterationErr = errorsmod.Wrapf(errortypes.ErrJSONUnmarshal, "unable to locate JSON value at offset %d", child.Index)
+			return false
+		}
+
+		builder.WriteString(raw[cursor:start])
+		cursor = end
+
+		if !value.IsArray() && key.Str == "msg" {
+			var quoted string
+			quoted, iterationErr = quoteJSONString(child.Raw)
+			if iterationErr != nil {
+				return false
+			}
+			builder.WriteString(quoted)
+			return true
+		}
+
+		iterationErr = writeStringifiedJSONMsgFields(builder, child)
+		return iterationErr == nil
+	})
+	if iterationErr != nil {
+		return iterationErr
+	}
+
+	builder.WriteString(raw[cursor:])
+	return nil
+}
+
+// quoteJSONString encodes s as a JSON string, matching the encoding used by
+// sjson when setting a string value.
+func quoteJSONString(s string) (string, error) {
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' || s[i] > 0x7f || s[i] == '"' || s[i] == '\\' {
+			bz, err := json.Marshal(s)
+			if err != nil {
+				return "", err
+			}
+			return string(bz), nil
+		}
+	}
+
+	return `"` + s + `"`, nil
 }
 
 // unmarshalBytesToJSONObject converts a bytestream into

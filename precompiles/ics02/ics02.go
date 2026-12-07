@@ -2,7 +2,6 @@ package ics02
 
 import (
 	"bytes"
-	"fmt"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -27,8 +26,9 @@ var (
 	// Embed abi json file to the executable binary. Needed when importing as dependency.
 	//
 	//go:embed abi.json
-	f   []byte
-	ABI abi.ABI
+	f                   []byte
+	ABI                 abi.ABI
+	cosmosErrorRegistry *cmn.CosmosErrorRegistry
 )
 
 func init() {
@@ -37,6 +37,7 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
+	cosmosErrorRegistry = cmn.MustNewCosmosErrorRegistry(ABI, ErrorMappings(), cmn.SharedSDKErrorMappings(), nil)
 }
 
 // Precompile defines the precompiled contract for ICS02.
@@ -44,15 +45,18 @@ type Precompile struct {
 	cmn.Precompile
 
 	abi.ABI
-	cdc          codec.Codec
-	clientKeeper ibcutils.ClientKeeper
+	cdc            codec.Codec
+	clientKeeper   ibcutils.ClientKeeper
+	clientV2Keeper ibcutils.ClientV2Keeper
 }
 
 // NewPrecompile creates a new Client Precompile instance as a
-// PrecompiledContract interface.
+// PrecompiledContract interface. A nil clientV2Keeper skips the relayer
+// allowlist check (the client is then permissionless).
 func NewPrecompile(
 	cdc codec.Codec,
 	clientKeeper ibcutils.ClientKeeper,
+	clientV2Keeper ibcutils.ClientV2Keeper,
 ) *Precompile {
 	return &Precompile{
 		cdc: cdc,
@@ -61,8 +65,9 @@ func NewPrecompile(
 			TransientKVGasConfig: storetypes.TransientGasConfig(),
 			ContractAddress:      common.HexToAddress(evmtypes.ICS02PrecompileAddress),
 		},
-		ABI:          ABI,
-		clientKeeper: clientKeeper,
+		ABI:            ABI,
+		clientKeeper:   clientKeeper,
+		clientV2Keeper: clientV2Keeper,
 	}
 }
 
@@ -111,7 +116,7 @@ func (p Precompile) Execute(ctx sdk.Context, stateDB vm.StateDB, contract *vm.Co
 	case GetClientStateMethod:
 		return p.GetClientState(ctx, contract, stateDB, method, args)
 	default:
-		return nil, fmt.Errorf(cmn.ErrUnknownMethod, method.Name)
+		return nil, cmn.NewRevertWithSolidityError(ABI, cmn.SolidityErrUnknownMethod, method.Name)
 	}
 }
 

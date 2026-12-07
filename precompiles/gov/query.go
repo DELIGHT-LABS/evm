@@ -4,6 +4,9 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/core/vm"
 
+	cmn "github.com/cosmos/evm/precompiles/common"
+	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
+
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -42,12 +45,12 @@ func (p *Precompile) GetVotes(
 
 	res, err := p.govQuerier.Votes(ctx, queryVotesReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetVotesMethod, err, nil).Err
 	}
 
 	output, err := new(VotesOutput).FromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrQueryFailed, GetVotesMethod, err.Error())
 	}
 	return method.Outputs.Pack(output.Votes, output.PageResponse)
 }
@@ -66,12 +69,12 @@ func (p *Precompile) GetVote(
 
 	res, err := p.govQuerier.Vote(ctx, queryVotesReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetVoteMethod, err, nil).Err
 	}
 
 	output, err := new(VoteOutput).FromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrQueryFailed, GetVoteMethod, err.Error())
 	}
 	return method.Outputs.Pack(output.Vote)
 }
@@ -90,12 +93,12 @@ func (p *Precompile) GetDeposit(
 
 	res, err := p.govQuerier.Deposit(ctx, queryDepositReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetDepositMethod, err, nil).Err
 	}
 
 	output, err := new(DepositOutput).FromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrQueryFailed, GetDepositMethod, err.Error())
 	}
 	return method.Outputs.Pack(output.Deposit)
 }
@@ -114,12 +117,12 @@ func (p *Precompile) GetDeposits(
 
 	res, err := p.govQuerier.Deposits(ctx, queryDepositsReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetDepositsMethod, err, nil).Err
 	}
 
 	output, err := new(DepositsOutput).FromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrQueryFailed, GetDepositsMethod, err.Error())
 	}
 	return method.Outputs.Pack(output.Deposits, output.PageResponse)
 }
@@ -136,9 +139,20 @@ func (p *Precompile) GetTallyResult(
 		return nil, err
 	}
 
-	res, err := p.govQuerier.TallyResult(ctx, queryTallyResultReq)
+	// The SDK gov query server's TallyResult finalizes active proposals by
+	// deleting their votes after computing the tally, so this method must not
+	// run on the caller's store directly.
+	queryCtx := ctx
+	if sms, ok := ctx.MultiStore().(vmstoretypes.SnapshotMultiStore); ok {
+		snapshot := sms.Snapshot()
+		defer sms.RevertToSnapshot(snapshot)
+	} else {
+		queryCtx, _ = ctx.CacheContext()
+	}
+
+	res, err := p.govQuerier.TallyResult(queryCtx, queryTallyResultReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetTallyResultMethod, err, nil).Err
 	}
 
 	output := new(TallyResultOutput).FromResponse(res)
@@ -159,12 +173,12 @@ func (p *Precompile) GetProposal(
 
 	res, err := p.govQuerier.Proposal(ctx, queryProposalReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetProposalMethod, err, nil).Err
 	}
 
 	output, err := new(ProposalOutput).FromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrQueryFailed, GetProposalMethod, err.Error())
 	}
 	return method.Outputs.Pack(output.Proposal)
 }
@@ -183,12 +197,12 @@ func (p *Precompile) GetProposals(
 
 	res, err := p.govQuerier.Proposals(ctx, queryProposalsReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetProposalsMethod, err, nil).Err
 	}
 
 	output, err := new(ProposalsOutput).FromResponse(res)
 	if err != nil {
-		return nil, err
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrQueryFailed, GetProposalsMethod, err.Error())
 	}
 	return method.Outputs.Pack(output.Proposals, output.PageResponse)
 }
@@ -207,7 +221,7 @@ func (p *Precompile) GetParams(
 
 	res, err := p.govQuerier.Params(ctx, queryParamsReq)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetParamsMethod, err, nil).Err
 	}
 
 	output := new(ParamsOutput).FromResponse(res)
@@ -228,7 +242,7 @@ func (p *Precompile) GetConstitution(
 
 	res, err := p.govQuerier.Constitution(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveQueryError(p.ABI, GetConstitutionMethod, err, nil).Err
 	}
 
 	return method.Outputs.Pack(res.Constitution)

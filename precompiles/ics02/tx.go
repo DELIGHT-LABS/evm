@@ -1,7 +1,6 @@
 package ics02
 
 import (
-	"fmt"
 	"math"
 	"math/big"
 	"time"
@@ -9,9 +8,11 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/core/vm"
 
+	cmn "github.com/cosmos/evm/precompiles/common"
 	clienttypes "github.com/cosmos/ibc-go/v11/modules/core/02-client/types"
 	commitmenttypesv2 "github.com/cosmos/ibc-go/v11/modules/core/23-commitment/types/v2"
 	host "github.com/cosmos/ibc-go/v11/modules/core/24-host"
+	ibcerrors "github.com/cosmos/ibc-go/v11/modules/core/errors"
 	ibcexported "github.com/cosmos/ibc-go/v11/modules/core/exported"
 
 	errorsmod "cosmossdk.io/errors"
@@ -33,7 +34,7 @@ const (
 // UpdateClient implements the ICS02 UpdateClient transactions.
 func (p *Precompile) UpdateClient(
 	ctx sdk.Context,
-	_ *vm.Contract,
+	contract *vm.Contract,
 	_ vm.StateDB,
 	method *abi.Method,
 	args []interface{},
@@ -44,24 +45,42 @@ func (p *Precompile) UpdateClient(
 	}
 
 	if host.ClientIdentifierValidator(clientID) != nil {
-		return nil, errorsmod.Wrapf(
-			clienttypes.ErrInvalidClient,
-			"invalid client ID: %s",
-			clientID,
-		)
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, SolidityErrInvalidClientID, clientID)
+	}
+
+	// Enforce the same per-client relayer allowlist that the SDK msg-server
+	// enforces for MsgUpdateClient. An empty AllowedRelayers list keeps the
+	// client permissionless.
+	if p.clientV2Keeper != nil {
+		config := p.clientV2Keeper.GetConfig(ctx, clientID)
+		relayer := sdk.AccAddress(contract.Caller().Bytes())
+		if !config.IsAllowedRelayer(relayer) {
+			return nil, errorsmod.Wrapf(
+				ibcerrors.ErrUnauthorized,
+				"relayer %s is not authorized to update client %s",
+				relayer.String(), clientID,
+			)
+		}
 	}
 
 	clientMsg, err := clienttypes.UnmarshalClientMessage(p.cdc, updateBz)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, UpdateClientMethod, err, nil).Err
+	}
+
+	// UnmarshalClientMessage returns (nil, nil) for empty bytes or an Any with an
+	// empty type URL, so reject that here instead of calling ValidateBasic on nil.
+	if clientMsg == nil {
+		err := errorsmod.Wrap(clienttypes.ErrInvalidClientType, "client message cannot be empty")
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, UpdateClientMethod, err, nil).Err
 	}
 
 	if err := clientMsg.ValidateBasic(); err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, UpdateClientMethod, err, nil).Err
 	}
 
 	if err := p.clientKeeper.UpdateClient(ctx, clientID, clientMsg); err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, UpdateClientMethod, err, nil).Err
 	}
 
 	if p.clientKeeper.GetClientStatus(ctx, clientID) == ibcexported.Frozen {
@@ -85,26 +104,22 @@ func (p *Precompile) VerifyMembership(
 	}
 
 	if host.ClientIdentifierValidator(clientID) != nil {
-		return nil, errorsmod.Wrapf(
-			clienttypes.ErrInvalidClient,
-			"invalid client ID: %s",
-			clientID,
-		)
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, SolidityErrInvalidClientID, clientID)
 	}
 
 	path := commitmenttypesv2.NewMerklePath(pathBz...)
 
 	if err := p.clientKeeper.VerifyMembership(ctx, clientID, proofHeight, 0, 0, proof, path, value); err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, VerifyMembershipMethod, err, nil).Err
 	}
 
 	timestampNano, err := p.clientKeeper.GetClientTimestampAtHeight(ctx, clientID, proofHeight)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, VerifyMembershipMethod, err, nil).Err
 	}
 	// Convert nanoseconds to seconds without overflow.
 	if timestampNano > math.MaxInt64 {
-		return nil, fmt.Errorf("timestamp in nanoseconds exceeds int64 max value")
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrMsgServerFailed, VerifyMembershipMethod, "timestamp in nanoseconds exceeds int64 max value")
 	}
 	timestampSeconds := time.Unix(0, int64(timestampNano)).Unix()
 
@@ -125,26 +140,22 @@ func (p *Precompile) VerifyNonMembership(
 	}
 
 	if host.ClientIdentifierValidator(clientID) != nil {
-		return nil, errorsmod.Wrapf(
-			clienttypes.ErrInvalidClient,
-			"invalid client ID: %s",
-			clientID,
-		)
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, SolidityErrInvalidClientID, clientID)
 	}
 
 	path := commitmenttypesv2.NewMerklePath(pathBz...)
 
 	if err := p.clientKeeper.VerifyNonMembership(ctx, clientID, proofHeight, 0, 0, proof, path); err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, VerifyNonMembershipMethod, err, nil).Err
 	}
 
 	timestampNano, err := p.clientKeeper.GetClientTimestampAtHeight(ctx, clientID, proofHeight)
 	if err != nil {
-		return nil, err
+		return nil, cosmosErrorRegistry.ResolveMsgServerError(p.ABI, VerifyNonMembershipMethod, err, nil).Err
 	}
 	// Convert nanoseconds to seconds without overflow.
 	if timestampNano > math.MaxInt64 {
-		return nil, fmt.Errorf("timestamp in nanoseconds exceeds int64 max value")
+		return nil, cmn.NewRevertWithSolidityError(p.ABI, cmn.SolidityErrMsgServerFailed, VerifyNonMembershipMethod, "timestamp in nanoseconds exceeds int64 max value")
 	}
 	timestampSeconds := time.Unix(0, int64(timestampNano)).Unix()
 

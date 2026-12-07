@@ -84,7 +84,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 				ABIEvents: s.precompile.Events,
 			}
 			passCheck = defaultLogCheck.WithExpPass(true)
-			outOfGasCheck = defaultLogCheck.WithErrContains(vm.ErrOutOfGas.Error())
+			outOfGasCheck = defaultLogCheck.WithErrContains("eth tx ran out of gas")
 
 			// reset tx args each test to avoid keeping custom
 			// values of previous tests (e.g. gasLimit)
@@ -139,17 +139,29 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 
 			It("fails with invalid JSON", func() {
 				callArgs.Args = []interface{}{proposerAddr, []byte("{invalid}"), minimalDeposit(s.network.GetBaseDenom(), big.NewInt(1))}
-				errCheck := defaultLogCheck.WithErrContains("invalid proposal JSON")
+				errCheck := defaultLogCheck.WithErrContains(vm.ErrExecutionReverted.Error()).
+					WithErrExact(cmn.NewRevertWithSolidityError(
+						s.precompile.ABI,
+						gov.SolidityErrInvalidProposalJSON,
+						gov.SubmitProposalMethod,
+						"invalid character 'i' looking for beginning of object key string",
+					))
 				_, _, err := s.factory.CallContractAndCheckLogs(
 					proposerKey, txArgs, callArgs, errCheck)
 				Expect(err).To(BeNil())
+
+				// Matches encoding/json.Unmarshal error for "{invalid}" into NewMsgSubmitProposal's proposal envelope.
 			})
 
 			It("fails with invalid deposit denom", func() {
 				jsonBlob := minimalBankSendProposalJSON(proposerAccAddr, s.network.GetBaseDenom(), "1")
 				invalidDep := []cmn.Coin{{Denom: "bad", Amount: big.NewInt(1)}}
 				callArgs.Args = []interface{}{proposerAddr, jsonBlob, invalidDep}
-				errCheck := defaultLogCheck.WithErrContains("invalid deposit denom")
+				errCheck := defaultLogCheck.WithErrContains(vm.ErrExecutionReverted.Error()).
+					WithErrExact(cmn.NewRevertWithSolidityError(
+						s.precompile.ABI,
+						gov.SolidityErrGovInvalidDepositDenom,
+					))
 				_, _, err := s.factory.CallContractAndCheckLogs(
 					proposerKey, txArgs, callArgs, errCheck)
 				Expect(err).To(BeNil())
@@ -163,7 +175,13 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 
 			It("fails with wrong proposal id", func() {
 				callArgs.Args = []interface{}{proposerAddr, uint64(999), minimalDeposit(s.network.GetBaseDenom(), big.NewInt(1))}
-				errCheck := defaultLogCheck.WithErrContains("not found")
+				errCheck := defaultLogCheck.WithErrContains(vm.ErrExecutionReverted.Error()).
+					WithErrExact(cmn.NewRevertWithSolidityError(
+						s.precompile.ABI,
+						cmn.SolidityErrMsgServerFailed,
+						gov.DepositMethod,
+						"collections: not found: key '999' of type github.com/cosmos/gogoproto/cosmos.gov.v1.Proposal",
+					))
 				_, _, err := s.factory.CallContractAndCheckLogs(proposerKey, txArgs, callArgs, errCheck)
 				Expect(err).To(BeNil())
 			})
@@ -232,10 +250,13 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 				notProposerKey := s.keyring.GetPrivKey(1)
 				notProposerAddr := s.keyring.GetAddr(1)
 				errCheck := defaultLogCheck.WithErrContains(
-					cmn.ErrRequesterIsNotMsgSender,
-					notProposerAddr.String(),
-					proposerAddr.String(),
-				)
+					vm.ErrExecutionReverted.Error(),
+				).WithErrExact(cmn.NewRevertWithSolidityError(
+					s.precompile.ABI,
+					cmn.SolidityErrRequesterIsNotMsgSender,
+					notProposerAddr,
+					proposerAddr,
+				))
 
 				_, _, err := s.factory.CallContractAndCheckLogs(notProposerKey, txArgs, callArgs, errCheck)
 				Expect(err).To(BeNil())
@@ -336,7 +357,13 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 					differentAddr, proposalID, option, metadata,
 				}
 
-				voterSetCheck := defaultLogCheck.WithErrContains(cmn.ErrRequesterIsNotMsgSender, s.keyring.GetAddr(0).String(), differentAddr.String())
+				voterSetCheck := defaultLogCheck.WithErrContains(vm.ErrExecutionReverted.Error()).
+					WithErrExact(cmn.NewRevertWithSolidityError(
+						s.precompile.ABI,
+						cmn.SolidityErrRequesterIsNotMsgSender,
+						s.keyring.GetAddr(0),
+						differentAddr,
+					))
 
 				_, _, err := s.factory.CallContractAndCheckLogs(s.keyring.GetPrivKey(0), txArgs, callArgs, voterSetCheck)
 				Expect(err).To(BeNil())
@@ -401,7 +428,13 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 					metadata,
 				}
 
-				voterSetCheck := defaultLogCheck.WithErrContains(cmn.ErrRequesterIsNotMsgSender, s.keyring.GetAddr(0).String(), differentAddr.String())
+				voterSetCheck := defaultLogCheck.WithErrContains(vm.ErrExecutionReverted.Error()).
+					WithErrExact(cmn.NewRevertWithSolidityError(
+						s.precompile.ABI,
+						cmn.SolidityErrRequesterIsNotMsgSender,
+						s.keyring.GetAddr(0),
+						differentAddr,
+					))
 
 				_, _, err := s.factory.CallContractAndCheckLogs(s.keyring.GetPrivKey(0), txArgs, callArgs, voterSetCheck)
 				Expect(err).To(BeNil())
@@ -695,6 +728,13 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 					Expect(out.TallyResult.Abstain).To(Equal("0"))
 					Expect(out.TallyResult.No).To(Equal("0"))
 					Expect(out.TallyResult.NoWithVeto).To(Equal("0"))
+
+					// The signed tally query must not delete the proposal's
+					// stored votes once its block is committed.
+					Expect(s.network.NextBlock()).To(BeNil())
+					votesRes, err := s.network.GetGovClient().Votes(s.network.GetContext(), &govv1.QueryVotesRequest{ProposalId: proposalID})
+					Expect(err).To(BeNil())
+					Expect(votesRes.Votes).To(HaveLen(1))
 				})
 			})
 
@@ -743,7 +783,13 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 						s.keyring.GetPrivKey(0),
 						txArgs,
 						callArgs,
-						defaultLogCheck.WithErrContains("proposal 999 doesn't exist"),
+						defaultLogCheck.WithErrContains(vm.ErrExecutionReverted.Error()).
+							WithErrExact(cmn.NewRevertWithSolidityError(
+								s.precompile.ABI,
+								cmn.SolidityErrQueryFailed,
+								gov.GetProposalMethod,
+								"rpc error: code = NotFound desc = proposal 999 doesn't exist",
+							)),
 					)
 					Expect(err).To(BeNil())
 				})
@@ -1342,7 +1388,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 
 				// 2. Deposit to gov prop from contract 2
 				txArgs.To = &contractAddrDupe
-				txArgs.GasLimit = 1_000_000_000
+				txArgs.GasLimit = 16_000_000
 				callArgs.MethodName = testDepositFromContract
 				callArgs.Args = []interface{}{
 					contractProposalID,
@@ -1365,7 +1411,7 @@ func TestPrecompileIntegrationTestSuite(t *testing.T, create network.CreateEvmAp
 				It("should cancel proposal and fund to communityPool", func() {
 					baseDenom := s.network.GetBaseDenom()
 					txArgs.To = &contractAddr
-					txArgs.GasLimit = 1_000_000_000
+					txArgs.GasLimit = 16_000_000
 					callArgs.MethodName = "testTransferCancelFund"
 					callArgs.Args = []interface{}{
 						contractAddrDupe,
@@ -2153,13 +2199,23 @@ func minimalDeposit(denom string, amount *big.Int) []cmn.Coin {
 // minimalBankSendProposalJSON returns a valid governance proposal encoded as UTF‑8 bytes.
 func minimalBankSendProposalJSON(to sdk.AccAddress, denom, amount string) []byte {
 	// proto‑JSON marshal via std JSON since test helpers don’t expose codec here.
-	// We craft by hand for brevity.
-	msgJSON, _ := json.Marshal(map[string]interface{}{
-		"@type": "/cosmos.bank.v1beta1.MsgSend",
+	// Messages must be in the codec's canonical form, so fields follow the
+	// proto declaration order.
+	type coin struct {
+		Denom  string `json:"denom"`
+		Amount string `json:"amount"`
+	}
+	msgJSON, _ := json.Marshal(struct {
+		Type        string `json:"@type"`
+		FromAddress string `json:"from_address"`
+		ToAddress   string `json:"to_address"`
+		Amount      []coin `json:"amount"`
+	}{
+		Type: "/cosmos.bank.v1beta1.MsgSend",
 		// from_address must be gov module account
-		"from_address": govModuleAddr.String(),
-		"to_address":   to.String(),
-		"amount":       []map[string]string{{"denom": denom, "amount": amount}},
+		FromAddress: govModuleAddr.String(),
+		ToAddress:   to.String(),
+		Amount:      []coin{{Denom: denom, Amount: amount}},
 	})
 
 	prop := map[string]interface{}{
