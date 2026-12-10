@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	ethparams "github.com/ethereum/go-ethereum/params"
@@ -131,7 +132,7 @@ func (t *queryTrace) close(err error) {
 	evmtrace.EndSpanErr(t.span, err)
 }
 
-func (t *queryTrace) result(finalErr error, output []byte, candidate *txCandidateResult, finalState *statedb.StateDB) (*any, error) {
+func (t *queryTrace) result(vmError string, candidate *txCandidateResult, finalState *statedb.StateDB) (*any, error) {
 	var resultState tracing.StateDB = finalState
 	if t.prestateDiff != nil {
 		var err error
@@ -143,6 +144,14 @@ func (t *queryTrace) result(finalErr error, output []byte, candidate *txCandidat
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
+	}
+	var finalErr error
+	var output []byte
+	switch vmError {
+	case vm.ErrExecutionReverted.Error():
+		finalErr, output = vm.ErrExecutionReverted, candidate.response.Ret
+	case vm.ErrOutOfGas.Error():
+		finalErr = vm.ErrOutOfGas
 	}
 	t.deferred.finish(finalErr, output, candidate.receipt, resultState)
 	var result any

@@ -95,13 +95,19 @@ func PrepareAll(ctx sdk.Context, config Config, targets ...Target) (sdk.Context,
 		group.children = append(group.children, state)
 	}
 	if len(targets) != 0 {
-		ctx = ctx.WithMultiStore(vmtracer.ObserveStoreWrites(ctx.MultiStore(), group.observeStore))
+		ctx = group.ObserveWrites(ctx)
 	}
 	if len(config.Overrides) != 0 {
 		ctx, group.tracker = withOverrideWriteTracking(ctx, config)
 		group.resultBase = config.Before
 	}
 	return ctx, group
+}
+
+// ObserveWrites attaches the same recorder to a new delivery cache (the SDK
+// creates separate branches for ante and message execution).
+func (s *Diff) ObserveWrites(ctx sdk.Context) sdk.Context {
+	return ctx.WithMultiStore(vmtracer.ObserveStoreWrites(ctx.MultiStore(), s.observeStore))
 }
 
 func (s *Diff) observeStore(store storetypes.StoreKey, key []byte) {

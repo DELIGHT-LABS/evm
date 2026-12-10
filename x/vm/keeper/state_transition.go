@@ -236,7 +236,7 @@ func calculateCumulativeGasFromEthResponse(meter storetypes.GasMeter, res *types
 // returning.
 //
 // For relevant discussion see: https://github.com/cosmos/cosmos-sdk/discussions/9072
-func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (_ *types.MsgEthereumTxResponse, err error) {
+func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (response *types.MsgEthereumTxResponse, err error) {
 	ctx, span := ctx.StartSpan(tracer, "ApplyTransaction", trace.WithAttributes(
 		attribute.String("hash", tx.Hash().String()),
 	))
@@ -254,15 +254,25 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (_ 
 		return nil, errorsmod.Wrap(err, "failed to return ethereum transaction as core message")
 	}
 
+	var rpcHooks *tracing.Hooks
+	var result *txCandidateResult
+	if t := deliveryTraceFromContext(ctx); t != nil && t.prepared != nil && t.index == ctx.TxIndex() && t.targets[t.index].Hash == tx.Hash() {
+		rpcHooks = t.prepared.deferred.hooks
+		if diff := t.prepared.prestateDiff; diff != nil {
+			ctx = diff.ObserveWrites(ctx)
+		}
+		defer func() { t.finish(ctx, txConfig, response, result, err) }()
+	}
 	if !k.HasHooks() {
-		return k.applyTransactionWithoutPostTxHooks(ctx, *msg, cfg, txConfig)
+		return k.applyTransactionWithoutPostTxHooks(ctx, *msg, cfg, txConfig, rpcHooks)
 	}
 
-	result, err := k.runTxCandidate(ctx, txCandidateInput{
+	result, err = k.runTxCandidate(ctx, txCandidateInput{
 		msg:      *msg,
 		txType:   tx.Type(),
 		cfg:      cfg,
 		txConfig: txConfig,
+		tracer:   rpcHooks,
 	})
 	if result != nil && (result.hookFailed || result.outOfGas) {
 		chargedGas := result.chargedGas
@@ -298,6 +308,7 @@ func (k *Keeper) applyTransactionWithoutPostTxHooks(
 	msg core.Message,
 	cfg *statedb.EVMConfig,
 	txConfig statedb.TxConfig,
+	rpcHooks *tracing.Hooks,
 ) (*types.MsgEthereumTxResponse, error) {
 	// Create a cache context so failed EVM state changes can be discarded. The
 	// cache is committed only when the transaction succeeds.
@@ -305,7 +316,7 @@ func (k *Keeper) applyTransactionWithoutPostTxHooks(
 	// thus restricted to be used only inside `ApplyMessage`.
 	tmpCtx, commitFn := ctx.CacheContext()
 
-	tmpCtx, tracingHooks := k.prepareTracing(tmpCtx, msg, txConfig, true)
+	tmpCtx, tracingHooks := k.prepareTracing(tmpCtx, msg, txConfig, true, rpcHooks)
 	stateDB := statedb.New(tmpCtx, k, txConfig)
 	res, err := k.ApplyMessageWithConfig(tmpCtx, stateDB, msg, tracingHooks, true, false, cfg, txConfig, false, nil)
 	if err != nil {

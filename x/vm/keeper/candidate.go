@@ -71,12 +71,7 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 		evmCtx = buildTraceCtx(candidateCtx, input.msg.GasLimit)
 	}
 
-	var tracingHooks *tracing.Hooks
-	if input.tracer != nil {
-		evmCtx, tracingHooks = k.prepareTracingWithBase(evmCtx, input.msg, input.txConfig, !input.simulate, input.tracer)
-	} else {
-		evmCtx, tracingHooks = k.prepareTracing(evmCtx, input.msg, input.txConfig, !input.simulate)
-	}
+	evmCtx, tracingHooks := k.prepareTracing(evmCtx, input.msg, input.txConfig, !input.simulate, input.tracer)
 	stateDB := statedb.New(evmCtx, k, input.txConfig)
 	var traceSnapshot int
 	if journalOnly && input.tracer != nil {

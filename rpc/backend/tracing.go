@@ -11,9 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	tmrpcclient "github.com/cometbft/cometbft/rpc/client"
 	tmrpctypes "github.com/cometbft/cometbft/rpc/core/types"
-	tmtypes "github.com/cometbft/cometbft/types"
 
 	rpctypes "github.com/cosmos/evm/rpc/types"
 	evmtrace "github.com/cosmos/evm/trace"
@@ -58,86 +56,14 @@ func (b *Backend) TraceTransaction(ctx context.Context, hash common.Hash, config
 		b.Logger.Debug("tx index out of bounds", "index", transaction.TxIndex, "hash", hash.String(), "height", blk.Block.Height)
 		return nil, fmt.Errorf("transaction not included in block %v", blk.Block.Height)
 	}
-
-	var predecessors []*evmtypes.MsgEthereumTx
-	if transaction.TxIndex > 0 {
-		predecessors, err = b.traceMessages(ctx, blk.Block, int(transaction.TxIndex)) // #nosec G115 -- index is within the block's slice bounds
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	tx, err := b.ClientCtx.TxConfig.TxDecoder()(blk.Block.Txs[transaction.TxIndex])
-	if err != nil {
-		b.Logger.Debug("tx not found", "hash", hash)
-		return nil, err
-	}
-
-	// add predecessor messages in current cosmos tx
-	msgs := tx.GetMsgs()
-	if uint64(transaction.MsgIndex) >= uint64(len(msgs)) {
-		return nil, fmt.Errorf("transaction message index %d out of bounds in block %d", transaction.MsgIndex, blk.Block.Height)
-	}
-	for _, msg := range msgs[:transaction.MsgIndex] {
-		ethMsg, ok := msg.(*evmtypes.MsgEthereumTx)
-		if !ok {
-			continue
-		}
-		predecessors = append(predecessors, ethMsg)
-	}
-
-	ethMessage, ok := msgs[transaction.MsgIndex].(*evmtypes.MsgEthereumTx)
-	if !ok {
-		b.Logger.Debug("invalid transaction type", "type", fmt.Sprintf("%T", tx))
-		return nil, fmt.Errorf("invalid transaction type %T", tx)
-	}
-
-	nc, ok := b.ClientCtx.Client.(tmrpcclient.NetworkClient)
-	if !ok {
-		return nil, errors.New("invalid rpc client")
-	}
-
-	cp, err := nc.ConsensusParams(ctx, &blk.Block.Height)
+	results, err := b.traceDelivery(ctx, blk, int(transaction.TxIndex), &hash, config)
 	if err != nil {
 		return nil, err
 	}
-
-	traceTxRequest := evmtypes.QueryTraceTxRequest{
-		Msg:             ethMessage,
-		Predecessors:    predecessors,
-		BlockNumber:     blk.Block.Height,
-		BlockTime:       blk.Block.Time,
-		BlockHash:       common.Bytes2Hex(blk.BlockID.Hash),
-		ProposerAddress: sdk.ConsAddress(blk.Block.ProposerAddress),
-		ChainId:         b.EvmChainID.Int64(),
-		BlockMaxGas:     cp.ConsensusParams.Block.MaxGas,
+	if results[0].Error != "" {
+		return nil, errors.New(results[0].Error)
 	}
-
-	if config != nil {
-		traceTxRequest.TraceConfig = b.convertConfig(config)
-	}
-
-	// minus one to get the context of block beginning
-	contextHeight := transaction.Height - 1
-	if contextHeight < 1 {
-		// In Ethereum, the genesis block height is 0, but in CometBFT, the genesis block height is 1.
-		// So here we set the minimum requested height to 1.
-		contextHeight = 1
-	}
-	traceResult, err := b.QueryClient.TraceTx(rpctypes.ContextWithHeight(ctx, contextHeight), &traceTxRequest)
-	if err != nil {
-		return nil, err
-	}
-
-	// Response format is unknown due to custom tracer config param
-	// More information can be found here https://geth.ethereum.org/docs/dapp/tracing-filtered
-	var decodedResult interface{}
-	err = json.Unmarshal(traceResult.Data, &decodedResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return decodedResult, nil
+	return results[0].Result, nil
 }
 
 func (b *Backend) convertConfig(config *rpctypes.TraceConfig) *evmtypes.TraceConfig {
@@ -147,41 +73,6 @@ func (b *Backend) convertConfig(config *rpctypes.TraceConfig) *evmtypes.TraceCon
 	cfg := config.TraceConfig
 	cfg.TracerJsonConfig = string(config.TracerConfig)
 	return &cfg
-}
-
-// traceMessages collects the Ethereum transactions in the given prefix of a
-// Comet block. Missing results or undecodable included transactions cannot be
-// skipped: a later trace would then start from unverified state.
-func (b *Backend) traceMessages(ctx context.Context, block *tmtypes.Block, end int) ([]*evmtypes.MsgEthereumTx, error) {
-	blockRes, err := b.CometBlockResultByNumber(ctx, &block.Height)
-	if err != nil {
-		return nil, err
-	}
-	if blockRes == nil || len(blockRes.TxsResults) != len(block.Txs) {
-		return nil, fmt.Errorf("transaction results do not match block %d", block.Height)
-	}
-
-	txDecoder := b.ClientCtx.TxConfig.TxDecoder()
-	var messages []*evmtypes.MsgEthereumTx
-	for i, tx := range block.Txs[:end] {
-		result := blockRes.TxsResults[i]
-		if result == nil {
-			return nil, fmt.Errorf("missing transaction result at index %d in block %d", i, block.Height)
-		}
-		if !evmtypes.TxSucessOrExpectedFailure(result) {
-			continue
-		}
-		decoded, err := txDecoder(tx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode included transaction at index %d in block %d: %w", i, block.Height, err)
-		}
-		for _, msg := range decoded.GetMsgs() {
-			if ethMsg, ok := msg.(*evmtypes.MsgEthereumTx); ok {
-				messages = append(messages, ethMsg)
-			}
-		}
-	}
-	return messages, nil
 }
 
 // TraceBlock configures a new tracer according to the provided configuration, and
@@ -201,52 +92,7 @@ func (b *Backend) TraceBlock(ctx context.Context, height rpctypes.BlockNumber,
 		// If there are no transactions return empty array
 		return []*evmtypes.TxTraceResult{}, nil
 	}
-
-	txsMessages, err := b.traceMessages(ctx, block.Block, txsLength)
-	if err != nil {
-		return nil, err
-	}
-
-	// minus one to get the context at the beginning of the block
-	contextHeight := height - 1
-	if contextHeight < 1 {
-		// 0 is a special value for `NewContextWithHeight`.
-		contextHeight = 1
-	}
-	ctxWithHeight := rpctypes.ContextWithHeight(ctx, int64(contextHeight))
-
-	nc, ok := b.ClientCtx.Client.(tmrpcclient.NetworkClient)
-	if !ok {
-		return nil, errors.New("invalid rpc client")
-	}
-
-	cp, err := nc.ConsensusParams(ctx, &block.Block.Height)
-	if err != nil {
-		return nil, err
-	}
-
-	traceBlockRequest := &evmtypes.QueryTraceBlockRequest{
-		Txs:             txsMessages,
-		TraceConfig:     b.convertConfig(config),
-		BlockNumber:     block.Block.Height,
-		BlockTime:       block.Block.Time,
-		BlockHash:       common.Bytes2Hex(block.BlockID.Hash),
-		ProposerAddress: sdk.ConsAddress(block.Block.ProposerAddress),
-		ChainId:         b.EvmChainID.Int64(),
-		BlockMaxGas:     cp.ConsensusParams.Block.MaxGas,
-	}
-
-	res, err := b.QueryClient.TraceBlock(ctxWithHeight, traceBlockRequest)
-	if err != nil {
-		return nil, err
-	}
-
-	decodedResults := make([]*evmtypes.TxTraceResult, 0, len(txsMessages))
-	if err := json.Unmarshal(res.Data, &decodedResults); err != nil {
-		return nil, err
-	}
-
-	return decodedResults, nil
+	return b.traceDelivery(ctx, block, txsLength-1, nil, config)
 }
 
 // TraceCall executes a call with the given arguments and returns the structured logs

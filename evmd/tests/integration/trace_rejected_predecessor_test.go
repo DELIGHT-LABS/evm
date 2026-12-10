@@ -30,6 +30,7 @@ import (
 
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/client"
+	cryptocodec "github.com/cosmos/cosmos-sdk/crypto/codec"
 	"github.com/cosmos/cosmos-sdk/server"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
@@ -141,17 +142,26 @@ func assertHistoricalTraceReplay(t *testing.T, deliveryError, replayError error,
 	blockCtx := nw.GetContext()
 	height := blockCtx.BlockHeight()
 	block := &cmttypes.Block{
-		Header: cmttypes.Header{Height: height, Time: blockCtx.BlockTime(), ProposerAddress: blockCtx.BlockHeader().ProposerAddress},
-		Data:   cmttypes.Data{Txs: txs},
+		Header:     cmttypes.Header{Height: height, Time: blockCtx.BlockTime(), ProposerAddress: blockCtx.BlockHeader().ProposerAddress},
+		Data:       cmttypes.Data{Txs: txs},
+		LastCommit: &cmttypes.Commit{Height: height - 1},
 	}
 	comet := mocks.NewClient(t)
+	var validators []*cmttypes.Validator
+	for i, v := range nw.GetValidators() {
+		pk, err := v.ConsPubKey()
+		require.NoError(t, err)
+		key, err := cryptocodec.ToCmtPubKeyInterface(pk)
+		require.NoError(t, err)
+		validators = append(validators, cmttypes.NewValidator(key, blockCtx.VoteInfos()[i].Validator.Power))
+		block.LastCommit.Signatures = append(block.LastCommit.Signatures, cmttypes.CommitSig{BlockIDFlag: cmttypes.BlockIDFlagCommit})
+	}
+	parent := height - 1
+	comet.On("Validators", mock.Anything, &parent, mock.Anything, mock.Anything).Return(&cmtrpctypes.ResultValidators{BlockHeight: parent, Total: len(validators), Validators: validators}, nil)
 	comet.On("Block", mock.Anything, &height).Return(&cmtrpctypes.ResultBlock{
 		Block: block, BlockID: cmttypes.BlockID{Hash: blockCtx.HeaderHash()},
 	}, nil)
 	comet.On("BlockResults", mock.Anything, &height).Return(&cmtrpctypes.ResultBlockResults{Height: height, TxsResults: finalized.TxResults}, nil)
-	consensus := cmttypes.DefaultConsensusParams()
-	consensus.Block.MaxGas = blockCtx.ConsensusParams().Block.MaxGas
-	comet.On("ConsensusParams", mock.Anything, &height).Return(&cmtrpctypes.ResultConsensusParams{ConsensusParams: *consensus}, nil)
 
 	clientCtx := client.Context{}.WithClient(comet).WithTxConfig(txConfig).WithCodec(encoding.Codec)
 	serverCtx := server.NewDefaultContext()
@@ -164,6 +174,7 @@ func assertHistoricalTraceReplay(t *testing.T, deliveryError, replayError error,
 	query := baseapp.NewQueryServerTestHelper(queryCtx, encoding.InterfaceRegistry)
 	vmtypes.RegisterQueryServer(query, keeper)
 	b := &backend.Backend{
+		ReplayApp:   nw.CoreApp().(backend.ReplayApp),
 		ClientCtx:   clientCtx,
 		RPCClient:   comet,
 		QueryClient: &rpctypes.QueryClient{QueryClient: vmtypes.NewQueryClient(query)},
@@ -220,20 +231,17 @@ func assertHistoricalTraceReplay(t *testing.T, deliveryError, replayError error,
 		Result json.RawMessage `json:"result"`
 		Error  string          `json:"error"`
 	}
-	require.NoError(t, rpcClient.Call(&blockTrace, "debug_traceBlockByNumber", hexutil.EncodeUint64(blockHeight), config))
-	require.Len(t, blockTrace, wantIndex+1)
-
+	blockErr := rpcClient.Call(&blockTrace, "debug_traceBlockByNumber", hexutil.EncodeUint64(blockHeight), config)
 	var txTrace json.RawMessage
 	err = rpcClient.Call(&txTrace, "debug_traceTransaction", second.Hash(), config)
 	if replayError != nil {
-		require.ErrorContains(t, err, replayError.Error())
-		require.Contains(t, blockTrace[0].Error, replayError.Error())
-		require.Empty(t, blockTrace[0].Result)
-		require.NotEmpty(t, blockTrace[1].Error, "B cannot be traced without A's post-state; got %s", blockTrace[1].Result)
-		require.Contains(t, blockTrace[1].Error, replayError.Error())
-		require.Empty(t, blockTrace[1].Result)
+		require.ErrorContains(t, err, "delivery replay differs")
+		require.ErrorContains(t, blockErr, "delivery replay differs")
+		require.Empty(t, blockTrace)
 		return
 	}
+	require.NoError(t, blockErr)
+	require.Len(t, blockTrace, wantIndex+1)
 	require.NoError(t, err)
 	require.Empty(t, blockTrace[wantIndex].Error)
 	require.JSONEq(t, string(txTrace), string(blockTrace[wantIndex].Result))

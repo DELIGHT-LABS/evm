@@ -969,16 +969,7 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	var finalErr error
-	var output []byte
-	response := candidate.response
-	switch response.VmError {
-	case vm.ErrExecutionReverted.Error():
-		finalErr, output = vm.ErrExecutionReverted, response.Ret
-	case vm.ErrOutOfGas.Error():
-		finalErr = vm.ErrOutOfGas
-	}
-	result, err := prepared.result(finalErr, output, candidate, candidate.traceState)
+	result, err := prepared.result(candidate.response.VmError, candidate, candidate.traceState)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,18 +1015,15 @@ func (k *Keeper) traceTx(
 	if err != nil {
 		return nil, predecessorReplayError(result, err) == nil, status.Error(codes.Internal, err.Error())
 	}
-	var finalErr error
-	var output []byte
+	vmError := result.response.VmError
 	if result.outOfGas {
-		finalErr, output = vm.ErrOutOfGas, nil
-	} else if result.response.VmError == vm.ErrExecutionReverted.Error() {
-		finalErr, output = vm.ErrExecutionReverted, result.response.Ret
-	}
-	if result.outOfGas && result.receipt == nil {
-		result.receipt = &ethtypes.Receipt{GasUsed: msg.GasLimit, Status: ethtypes.ReceiptStatusFailed}
+		vmError = vm.ErrOutOfGas.Error()
+		if result.receipt == nil {
+			result.receipt = &ethtypes.Receipt{GasUsed: msg.GasLimit, Status: ethtypes.ReceiptStatusFailed}
+		}
 	}
 	finalState := statedb.New(ctx, k, config.txConfig)
-	traceResult, err := prepared.result(finalErr, output, result, finalState)
+	traceResult, err := prepared.result(vmError, result, finalState)
 	return traceResult, true, err
 }
 

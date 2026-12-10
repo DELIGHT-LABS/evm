@@ -1,10 +1,24 @@
 package keeper
 
 import (
+	"context"
+
 	"github.com/cosmos/evm/x/vm/statedb"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
+
+type deliveryTraceKey struct{}
+
+// WithDeliveryTrace binds the observer to this replay's parent context.
+func WithDeliveryTrace(ctx context.Context, trace *DeliveryTrace) context.Context {
+	return context.WithValue(ctx, deliveryTraceKey{}, trace)
+}
+
+func deliveryTraceFromContext(ctx sdk.Context) *DeliveryTrace {
+	trace, _ := ctx.Value(deliveryTraceKey{}).(*DeliveryTrace)
+	return trace
+}
 
 type evmViewStateKey struct{}
 
