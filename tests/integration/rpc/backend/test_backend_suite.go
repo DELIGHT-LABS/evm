@@ -98,7 +98,7 @@ func (s *TestSuite) SetupTest() {
 
 	mempool := NewEvmMempoolMock(s.T())
 
-	s.backend = rpcbackend.NewBackend(ctx, clientCtx, idxer, mempool, rpcbackend.WithLogger(ctx.Logger))
+	s.backend = rpcbackend.NewBackend(ctx, clientCtx, idxer, mempool, nw.CoreApp().(rpcbackend.ReplayApp), rpcbackend.WithLogger(ctx.Logger))
 	s.backend.Cfg.JSONRPC.GasCap = 0
 	s.backend.Cfg.JSONRPC.EVMTimeout = 0
 	s.backend.Cfg.JSONRPC.AllowInsecureUnlock = true

@@ -14,8 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/eth/tracers"
-	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -290,17 +288,19 @@ func (k Keeper) EthCall(c context.Context, req *types.EthCallRequest) (_ *types.
 	}
 
 	msg := args.ToMessage(cfg.BaseFee, false, false)
-	txConfig := statedb.NewEmptyTxConfig()
-	ctx, tracingHooks := k.prepareTracing(ctx, *msg, txConfig, false)
-
-	// pass false to not commit StateDB
-	stateDB := statedb.New(ctx, &k, txConfig)
-	res, err := k.ApplyMessageWithConfig(ctx, stateDB, *msg, tracingHooks, false, false, cfg, txConfig, false, overrides)
+	candidate, err := k.runTxCandidate(ctx, txCandidateInput{
+		msg:       *msg,
+		txType:    args.TxType(ethtypes.LegacyTxType),
+		cfg:       cfg,
+		txConfig:  statedb.NewEmptyTxConfig(),
+		overrides: overrides,
+		simulate:  true,
+	})
 	if err != nil {
 		return nil, rpctypes.QueryErrorWithStatus(c, codes.Internal, err)
 	}
 
-	return res, nil
+	return candidate.response, nil
 }
 
 // EstimateGas implements eth_estimateGas rpc api.
@@ -449,22 +449,8 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			if err != nil {
 				return true, nil, err
 			}
+			tmpCtx = withViewGasRetry(tmpCtx, gas < hi)
 		}
-		if !hasHooks {
-			// Each gas candidate owns a fresh tracing lifecycle.
-			tmpCtx, tracingHooks := k.prepareTracing(tmpCtx, *msg, txConfig, false)
-			// pass false to not commit StateDB
-			stateDB := statedb.New(tmpCtx, &k, txConfig)
-			rsp, err = k.ApplyMessageWithConfig(tmpCtx, stateDB, *msg, tracingHooks, false, false, cfg, txConfig, false, executionOverrides)
-			if err != nil {
-				if errors.Is(err, core.ErrIntrinsicGas) || errors.Is(err, core.ErrFloorDataGas) {
-					return true, nil, nil // Special case, raise gas limit
-				}
-				return true, nil, err // Bail out
-			}
-			return len(rsp.VmError) > 0, rsp, nil
-		}
-
 		candidate, candidateErr := k.runTxCandidate(tmpCtx, txCandidateInput{
 			msg:       *msg,
 			txType:    txType,
@@ -474,7 +460,13 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			simulate:  true,
 		})
 		if candidateErr != nil {
-			if errors.Is(candidateErr, core.ErrIntrinsicGas) || errors.Is(candidateErr, core.ErrFloorDataGas) {
+			if types.IsEstimateGasBudgetError(candidateErr) {
+				return true, nil, nil // Execution was limited by this gas candidate.
+			}
+			// Outer gas checks fail before an EVM response exists. Tracer
+			// rejections and post-hook failures carry a response.
+			if candidate != nil && candidate.response == nil &&
+				(errors.Is(candidateErr, core.ErrIntrinsicGas) || errors.Is(candidateErr, core.ErrFloorDataGas)) {
 				return true, nil, nil // Special case, raise gas limit
 			}
 			return true, nil, candidateErr // Bail out
@@ -500,17 +492,18 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	if len(msg.Data) == 0 && msg.To != nil {
 		acct := k.GetAccountWithoutBalance(ctx, *msg.To)
 		if acct == nil || !acct.HasCodeHash() {
+			// This optional shortcut may fall back to the actual allowance, but
+			// a shortfall at that allowance must be returned to the caller.
 			failed, _, err := executable(ethparams.TxGas)
-			if hasHooks {
-				if err != nil {
-					return nil, err
+			if err != nil {
+				return nil, err
+			}
+			if !failed {
+				if !hasHooks {
+					return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
 				}
-				if !failed {
-					hi = ethparams.TxGas
-					shortcutSucceeded = true
-				}
-			} else if err == nil && !failed {
-				return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
+				hi = ethparams.TxGas
+				shortcutSucceeded = true
 			}
 		}
 	}
@@ -523,20 +516,15 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			return nil, err
 		}
 		if failed {
-			// Preserve Cosmos error semantics when the cap is reached
-			if hi == gasCap {
-				if result != nil && result.VmError != vm.ErrOutOfGas.Error() {
-					if result.VmError == vm.ErrExecutionReverted.Error() {
-						return &types.EstimateGasResponse{
-							Ret:     result.Ret,
-							VmError: result.VmError,
-						}, nil
-					}
-					return nil, errors.New(result.VmError)
-				}
-				return nil, fmt.Errorf("gas required exceeds allowance (%d)", gasCap)
+			if result != nil && result.VmError == vm.ErrExecutionReverted.Error() {
+				return &types.EstimateGasResponse{
+					Ret:     result.Ret,
+					VmError: result.VmError,
+				}, nil
 			}
-			// If no larger allowance is available, fail fast
+			if hi == gasCap && result != nil && result.VmError != vm.ErrOutOfGas.Error() {
+				return nil, errors.New(result.VmError)
+			}
 			return nil, fmt.Errorf("gas required exceeds allowance (%d)", hi)
 		}
 
@@ -668,8 +656,8 @@ type traceTxConfig struct {
 	evmConfig      *statedb.EVMConfig
 	txConfig       statedb.TxConfig
 	traceConfig    *types.TraceConfig
-	commit         bool
 	stateOverrides *rpctypes.StateOverride
+	simulate       bool
 }
 
 // TraceTx configures a new tracer according to the provided configuration, and
@@ -681,6 +669,7 @@ func (k Keeper) TraceTx(c context.Context, req *types.QueryTraceTxRequest) (_ *t
 	}
 
 	ctx := sdk.UnwrapSDKContext(c)
+	ctx, _ = ctx.CacheContext()
 	ctx, span := ctx.StartSpan(tracer, "TraceTx", trace.WithAttributes(
 		attribute.Int64("block_number", req.BlockNumber),
 		attribute.String("block_hash", req.BlockHash),
@@ -743,33 +732,32 @@ func (k Keeper) TraceTx(c context.Context, req *types.QueryTraceTxRequest) (_ *t
 	ctx = evmante.BuildEvmExecutionCtx(ctx).
 		WithGasMeter(storetypes.NewGasMeter(maxPredecessorGas))
 	for i, tx := range req.Predecessors {
+		if tx == nil || tx.AsTransaction() == nil {
+			return nil, status.Errorf(codes.Internal, "missing predecessor transaction at index %d", i)
+		}
 		ethTx := tx.AsTransaction()
 		msg, err := core.TransactionToMessage(ethTx, signer, cfg.BaseFee)
 		if err != nil {
-			continue
+			return nil, status.Errorf(codes.Internal, "failed to recover predecessor %s: %s", ethTx.Hash(), err)
 		}
 		msg.GasLimit = min(msg.GasLimit, maxPredecessorGas)
 		txConfig.TxHash = ethTx.Hash()
 		txConfig.TxIndex = uint(i)
 
 		ctx = buildTraceCtx(ctx, msg.GasLimit)
-		replayCtx, tracingHooks := k.prepareTracing(ctx, *msg, txConfig, true)
-		// we ignore the error here. this endpoint, ideally, is called internally from the ETH backend, which will call this query
-		// using all previous txs in the trace transaction's block. some of those _could_ be invalid transactions.
-		stateDB := statedb.New(replayCtx, &k, txConfig)
-		rsp, _ := k.ApplyMessageWithConfig(replayCtx, stateDB, *msg, tracingHooks, true, false, cfg, txConfig, false, nil)
-		if rsp != nil {
-			ctx.GasMeter().ConsumeGas(rsp.GasUsed, "evm predecessor tx")
+		candidate, replayErr := k.runTxCandidate(ctx, txCandidateInput{msg: *msg, txType: ethTx.Type(), cfg: cfg, txConfig: txConfig})
+		if err := predecessorReplayError(candidate, replayErr); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if candidate != nil && candidate.response != nil {
+			ctx.GasMeter().ConsumeGas(candidate.response.GasUsed, "evm predecessor tx")
 		}
 	}
 
 	tx := req.Msg.AsTransaction()
-	txConfig.TxHash = tx.Hash()
-	if len(req.Predecessors) > 0 {
-		txConfig.TxIndex++
-	}
+	txConfig.TxIndex = uint(len(req.Predecessors))
 
-	result, err := k.traceTx(ctx, signer, tx, traceTxConfig{
+	result, _, err := k.traceTx(ctx, signer, tx, traceTxConfig{
 		evmConfig:   cfg,
 		txConfig:    txConfig,
 		traceConfig: req.TraceConfig,
@@ -798,6 +786,7 @@ func (k Keeper) TraceBlock(c context.Context, req *types.QueryTraceBlockRequest)
 	}
 
 	ctx := sdk.UnwrapSDKContext(c)
+	ctx, _ = ctx.CacheContext()
 	ctx, span := ctx.StartSpan(tracer, "TraceBlock", trace.WithAttributes(
 		attribute.Int64("block_number", req.BlockNumber),
 		attribute.String("block_hash", req.BlockHash),
@@ -843,19 +832,28 @@ func (k Keeper) TraceBlock(c context.Context, req *types.QueryTraceBlockRequest)
 
 	txConfig := statedb.NewEmptyTxConfig()
 
+	var blocked string
 	for i, tx := range req.Txs {
+		if blocked != "" {
+			results = append(results, &types.TxTraceResult{Error: blocked})
+			continue
+		}
 		result := types.TxTraceResult{}
-		ethTx := tx.AsTransaction()
-		txConfig.TxHash = ethTx.Hash()
 		txConfig.TxIndex = uint(i)
-		traceResult, err := k.traceTx(ctx, signer, ethTx, traceTxConfig{
+		var ethTx *ethtypes.Transaction
+		if tx != nil {
+			ethTx = tx.AsTransaction()
+		}
+		traceResult, replayComplete, err := k.traceTx(ctx, signer, ethTx, traceTxConfig{
 			evmConfig:   cfg,
 			txConfig:    txConfig,
 			traceConfig: req.TraceConfig,
-			commit:      true,
 		})
 		if err != nil {
 			result.Error = err.Error()
+			if !replayComplete {
+				blocked = fmt.Sprintf("cannot trace after predecessor replay failed at index %d: %s", i, err)
+			}
 		} else {
 			result.Result = traceResult
 		}
@@ -945,15 +943,34 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 		}
 	}
 
-	// trace call
-	result, err := k.traceTxWithMsg(ctx, msg, traceTxConfig{
+	prepared, err := k.prepareQueryTrace(ctx, msg, traceTxConfig{
 		evmConfig:      cfg,
 		txConfig:       txConfig,
 		traceConfig:    req.GetTraceConfig(),
 		stateOverrides: overrides,
+		simulate:       true,
 	})
 	if err != nil {
-		// error will be returned with detail status from traceTx
+		return nil, err
+	}
+	defer func() { prepared.close(err) }()
+	prepared.start()
+
+	candidate, err := k.runTxCandidate(prepared.ctx, txCandidateInput{
+		msg:       *msg,
+		txType:    args.TxType(ethtypes.LegacyTxType),
+		cfg:       cfg,
+		txConfig:  txConfig,
+		overrides: overrides,
+		simulate:  true,
+		tracer:    prepared.deferred.hooks,
+	})
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+
+	result, err := prepared.result(candidate.response.VmError, candidate, candidate.traceState)
+	if err != nil {
 		return nil, err
 	}
 
@@ -967,132 +984,47 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 	}, nil
 }
 
-// traceTx do trace on one transaction, it returns a tuple: (traceResult, error).
+// traceTx reports whether replay can continue independently of tracer output.
 func (k *Keeper) traceTx(
 	ctx sdk.Context,
 	signer ethtypes.Signer,
 	tx *ethtypes.Transaction,
 	config traceTxConfig,
-) (_ *any, err error) {
+) (_ *any, replayComplete bool, err error) {
+	if tx == nil {
+		return nil, false, status.Error(codes.Internal, "missing transaction")
+	}
+	config.txConfig.TxHash = tx.Hash()
 	ctx, span := ctx.StartSpan(tracer, "traceTx", trace.WithAttributes(
 		attribute.String("tx_hash", tx.Hash().Hex()),
 	))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 	msg, err := core.TransactionToMessage(tx, signer, config.evmConfig.BaseFee)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, false, status.Error(codes.Internal, err.Error())
 	}
 
-	return k.traceTxWithMsg(ctx, msg, config)
-}
-
-// traceTxWithMsg do trace on one Ethereum message, it returns a tuple: (traceResult, error).
-func (k *Keeper) traceTxWithMsg(
-	ctx sdk.Context,
-	msg *core.Message,
-	config traceTxConfig,
-) (_ *any, err error) {
-	txConfig := config.txConfig
-	traceConfig := config.traceConfig
-	if traceConfig == nil {
-		traceConfig = &types.TraceConfig{}
-	}
-
-	ctx, span := ctx.StartSpan(tracer, "traceTxWithMsg", trace.WithAttributes(
-		attribute.String("tx_hash", txConfig.TxHash.Hex()),
-		attribute.Int("tx_index", int(txConfig.TxIndex)),
-		attribute.String("from", msg.From.Hex()),
-	))
-	defer func() { evmtrace.EndSpanErr(span, err) }()
-	// Assemble the structured logger or the JavaScript tracer
-	var (
-		tracer           *tracers.Tracer
-		chainOverrides   *ethparams.ChainConfig
-		jsonTracerConfig json.RawMessage
-		timeout          = defaultTraceTimeout
-	)
-
-	if traceConfig.TracerJsonConfig != "" {
-		// ignore error. default to no traceConfig
-		_ = json.Unmarshal([]byte(traceConfig.TracerJsonConfig), &jsonTracerConfig)
-	}
-
-	if traceConfig.Overrides != nil {
-		chainOverrides = traceConfig.Overrides.EthereumConfig(types.GetEthChainConfig().ChainID)
-	}
-
-	logConfig := logger.Config{
-		EnableMemory:     traceConfig.EnableMemory,
-		DisableStorage:   traceConfig.DisableStorage,
-		DisableStack:     traceConfig.DisableStack,
-		EnableReturnData: traceConfig.EnableReturnData,
-		Limit:            int(traceConfig.Limit),
-		Overrides:        chainOverrides,
-	}
-
-	sLogger := logger.NewStructLogger(&logConfig)
-	tracer = &tracers.Tracer{
-		Hooks:     sLogger.Hooks(),
-		GetResult: sLogger.GetResult,
-		Stop:      sLogger.Stop,
-	}
-
-	tCtx := &tracers.Context{
-		BlockHash: common.BytesToHash(ctx.HeaderHash()),
-		TxIndex:   int(txConfig.TxIndex), //#nosec G115 -- int overflow is not a concern here
-		TxHash:    txConfig.TxHash,
-	}
-
-	// Define a meaningful timeout of a single transaction trace. The timeout is
-	// parsed and validated before any caller-supplied tracer is constructed.
-	// Note that the deadline itself is only installed after construction.
-	if traceConfig.Timeout != "" {
-		if timeout, err = time.ParseDuration(traceConfig.Timeout); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "timeout value: %s", err.Error())
-		}
-		if timeout <= 0 {
-			return nil, status.Errorf(codes.InvalidArgument, "timeout must be positive, got %s", timeout)
-		}
-	}
-
-	if traceConfig.Tracer != "" {
-		var cfg json.RawMessage
-		if traceConfig.TracerJsonConfig != "" {
-			cfg = json.RawMessage(traceConfig.TracerJsonConfig)
-		}
-		if tracer, err = tracers.DefaultDirectory.New(traceConfig.Tracer, tCtx, cfg,
-			types.GetEthChainConfig()); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-	}
-
-	// Handle timeouts and RPC cancellations
-	deadlineCtx, cancel := context.WithTimeout(ctx.Context(), timeout)
-	defer cancel()
-
-	go func() {
-		<-deadlineCtx.Done()
-		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
-			tracer.Stop(errors.New("execution timeout"))
-		}
-	}()
-
-	// Build EVM execution context
-	ctx = buildTraceCtx(ctx, msg.GasLimit)
-	ctx, tracingHooks := k.prepareTracingWithBase(ctx, *msg, txConfig, config.commit, tracer.Hooks)
-	stateDB := statedb.New(ctx, k, txConfig)
-	_, err = k.ApplyMessageWithConfig(ctx, stateDB, *msg, tracingHooks, config.commit, false, config.evmConfig, txConfig, false, config.stateOverrides)
+	prepared, err := k.prepareQueryTrace(ctx, msg, config)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, false, err
 	}
-
-	var result interface{}
-	result, err = tracer.GetResult()
+	defer func() { prepared.close(err) }()
+	ctx = prepared.ctx
+	prepared.start()
+	result, err := k.runTxCandidate(ctx, txCandidateInput{msg: *msg, txType: tx.Type(), cfg: config.evmConfig, txConfig: config.txConfig, tracer: prepared.deferred.hooks})
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, predecessorReplayError(result, err) == nil, status.Error(codes.Internal, err.Error())
 	}
-
-	return &result, nil
+	vmError := result.response.VmError
+	if result.outOfGas {
+		vmError = vm.ErrOutOfGas.Error()
+		if result.receipt == nil {
+			result.receipt = &ethtypes.Receipt{GasUsed: msg.GasLimit, Status: ethtypes.ReceiptStatusFailed}
+		}
+	}
+	finalState := statedb.New(ctx, k, config.txConfig)
+	traceResult, err := prepared.result(vmError, result, finalState)
+	return traceResult, true, err
 }
 
 // BaseFee implements the Query/BaseFee gRPC method

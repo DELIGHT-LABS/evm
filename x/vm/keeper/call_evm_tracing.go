@@ -33,7 +33,7 @@ func (k Keeper) prepareCallEVMTracing(
 		return ctx, manager.NestedHooks()
 	}
 
-	ctx, hooks := k.prepareTracing(ctx, msg, txConfig, commit)
+	ctx, hooks := k.prepareTracing(ctx, msg, txConfig, commit, nil)
 	manager, _ := vmtracer.FromContext(ctx)
 	stateDB.AttachTracerManager(manager)
 	return ctx, hooks

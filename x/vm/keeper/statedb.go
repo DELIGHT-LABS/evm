@@ -12,6 +12,7 @@ import (
 
 	evmtrace "github.com/cosmos/evm/trace"
 	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/tracer/prestate"
 	"github.com/cosmos/evm/x/vm/types"
 
 	errorsmod "cosmossdk.io/errors"
@@ -253,9 +254,9 @@ func (k *Keeper) SetAccount(ctx sdk.Context, addr common.Address, account stated
 	}
 
 	if types.IsEmptyCodeHash(account.CodeHash) {
-		k.DeleteCodeHash(ctx, addr)
+		k.deleteCodeHash(ctx, addr)
 	} else {
-		k.SetCodeHash(ctx, addr.Bytes(), account.CodeHash)
+		k.setCodeHash(ctx, addr.Bytes(), account.CodeHash)
 	}
 	k.accountKeeper.SetAccount(ctx, acct)
 
@@ -311,6 +312,11 @@ func (k *Keeper) DeleteState(ctx sdk.Context, addr common.Address, key common.Ha
 
 // SetCodeHash sets the code hash for the given contract address.
 func (k *Keeper) SetCodeHash(ctx sdk.Context, addrBytes, hashBytes []byte) {
+	k.setCodeHash(ctx, addrBytes, hashBytes)
+	prestate.RecordCodeWrite(ctx, k.storeKey, common.BytesToAddress(addrBytes))
+}
+
+func (k *Keeper) setCodeHash(ctx sdk.Context, addrBytes, hashBytes []byte) {
 	ctx, span := ctx.StartSpan(tracer, "SetCodeHash", trace.WithAttributes(
 		attribute.String("address", common.BytesToAddress(addrBytes).Hex()),
 		attribute.String("code_hash", common.BytesToHash(hashBytes).Hex()),
@@ -328,6 +334,11 @@ func (k *Keeper) SetCodeHash(ctx sdk.Context, addrBytes, hashBytes []byte) {
 
 // DeleteCodeHash deletes the code hash for the given contract address from the store.
 func (k *Keeper) DeleteCodeHash(ctx sdk.Context, addr common.Address) {
+	k.deleteCodeHash(ctx, addr)
+	prestate.RecordCodeWrite(ctx, k.storeKey, addr)
+}
+
+func (k *Keeper) deleteCodeHash(ctx sdk.Context, addr common.Address) {
 	ctx, span := ctx.StartSpan(tracer, "DeleteCodeHash", trace.WithAttributes(attribute.String("address", addr.Hex())))
 	defer span.End()
 	store := prefix.NewStore(ctx.KVStore(k.storeKey), types.KeyPrefixCodeHash)

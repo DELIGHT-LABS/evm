@@ -24,6 +24,10 @@ import (
 
 // CreateEvmd creates an evm app for integration tests
 func CreateEvmd(chainID string, evmChainID uint64, customBaseAppOptions ...func(*baseapp.BaseApp)) evm.EvmApp {
+	return createEvmdWithLogger(log.NewNopLogger(), chainID, evmChainID, customBaseAppOptions...)
+}
+
+func createEvmdWithLogger(logger log.Logger, chainID string, evmChainID uint64, customBaseAppOptions ...func(*baseapp.BaseApp)) evm.EvmApp {
 	// A temporary home directory is created and used to prevent race conditions
 	// related to home directory locks in chains that use the WASM module.
 	defaultNodeHome, err := os.MkdirTemp("", "evmd-temp-homedir")
@@ -32,7 +36,6 @@ func CreateEvmd(chainID string, evmChainID uint64, customBaseAppOptions ...func(
 	}
 
 	db := dbm.NewMemDB()
-	logger := log.NewNopLogger()
 	loadLatest := true
 	appOptions := NewAppOptionsWithFlagHomeAndChainID(defaultNodeHome, evmChainID)
 

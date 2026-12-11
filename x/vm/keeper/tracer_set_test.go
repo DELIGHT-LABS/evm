@@ -29,7 +29,7 @@ func TestPrepareTracingInstallsSessionTracerWithoutApplicationFactories(t *testi
 	k := Keeper{}
 	ctx := sdk.Context{}.WithContext(context.Background())
 
-	actualCtx, hooks := k.prepareTracing(ctx, core.Message{}, statedb.NewEmptyTxConfig(), false)
+	actualCtx, hooks := k.prepareTracing(ctx, core.Message{}, statedb.NewEmptyTxConfig(), false, nil)
 	require.NotNil(t, hooks)
 	_, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -67,7 +67,7 @@ func TestPrepareTracingInstallsApplicationFactories(t *testing.T) {
 		}}
 	})
 
-	actualCtx, hooks := k.prepareTracing(ctx, core.Message{}, txConfig, true)
+	actualCtx, hooks := k.prepareTracing(ctx, core.Message{}, txConfig, true, nil)
 	require.NotNil(t, hooks)
 	_, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -90,7 +90,7 @@ func TestPrepareTracingWithBasePreservesDispatchOrder(t *testing.T) {
 	k.SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
 		return ctx, &testExecutionTracer{hooks: newHooks("global")}
 	})
-	ctx, hooks := k.prepareTracingWithBase(ctx, core.Message{}, statedb.NewEmptyTxConfig(), false, newHooks("base"))
+	ctx, hooks := k.prepareTracing(ctx, core.Message{}, statedb.NewEmptyTxConfig(), false, newHooks("base"))
 	uninstall, err := vmsessiontracer.Install(ctx, vmsessiontracer.New(newHooks("session")))
 	require.NoError(t, err)
 	defer uninstall()
