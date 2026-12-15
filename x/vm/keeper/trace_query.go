@@ -19,18 +19,20 @@ import (
 
 	evmtrace "github.com/cosmos/evm/trace"
 	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/tracer/prestate"
 	"github.com/cosmos/evm/x/vm/types"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 type queryTrace struct {
-	ctx      sdk.Context
-	tracer   *tracers.Tracer
-	deferred *deferredTraceHooks
-	deadline context.Context
-	cancel   context.CancelFunc
-	span     trace.Span
+	ctx          sdk.Context
+	tracer       *tracers.Tracer
+	deferred     *deferredTraceHooks
+	prestateDiff *prestate.Diff
+	deadline     context.Context
+	cancel       context.CancelFunc
+	span         trace.Span
 }
 
 func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, traceConfig *types.TraceConfig) (_ *queryTrace, err error) {
@@ -52,6 +54,7 @@ func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, trac
 	if err != nil {
 		return nil, err
 	}
+	var prestateTargets []prestate.Target
 	var evmTracer *tracers.Tracer
 	if traceConfig.Tracer == "" {
 		var chainOverrides *ethparams.ChainConfig
@@ -77,6 +80,7 @@ func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, trac
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
+		prestateTargets = factory.prestateTargets
 	}
 
 	deadline, cancel := context.WithTimeout(ctx.Context(), timeout)
@@ -92,13 +96,21 @@ func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, trac
 		}
 		deferred.state.StateDB = before
 	}
+	var prestateDiff *prestate.Diff
+	if len(prestateTargets) != 0 || (input.isSimulation() && k.HasHooks() && input.overrides != nil) {
+		if before == nil {
+			before = statedb.New(traceCtx, k, input.txConfig)
+		}
+		traceCtx, prestateDiff = prestate.PrepareAll(traceCtx, prestate.Config{Before: before, Store: k.storeKey}, prestateTargets...)
+	}
 	prepared := &queryTrace{
-		ctx:      traceCtx,
-		tracer:   evmTracer,
-		deferred: deferred,
-		deadline: deadline,
-		cancel:   cancel,
-		span:     span,
+		ctx:          traceCtx,
+		tracer:       evmTracer,
+		deferred:     deferred,
+		prestateDiff: prestateDiff,
+		deadline:     deadline,
+		cancel:       cancel,
+		span:         span,
 	}
 	prepared.start()
 	return prepared, nil
@@ -137,6 +149,13 @@ func (t *queryTrace) close(err error) {
 
 func (t *queryTrace) result(candidate *txCandidateResult, finalState *statedb.StateDB) (json.RawMessage, error) {
 	var resultState tracing.StateDB = finalState
+	if t.prestateDiff != nil {
+		var err error
+		resultState, err = t.prestateDiff.Finish(finalState, candidate.traceOverrides)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
 	var finalErr error
 	var output []byte
 	switch candidate.response.VmError {
