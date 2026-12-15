@@ -7,12 +7,26 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
+type ExecutionMode uint8
+
+const (
+	ModeDeliver ExecutionMode = iota
+	ModeCall
+	ModeEstimateGas
+	ModeTraceCall
+	ModeInternal
+	ModeView
+)
+
 // ExecutionInfo identifies one top-level EVM execution.
 type ExecutionInfo struct {
-	Message core.Message
-	TxHash  common.Hash
-	TxIndex uint64
-	Commit  bool
+	Mode ExecutionMode
+	// PostTxHooks indicates candidate hook settlement, including simulations.
+	PostTxHooks bool
+	Message     core.Message
+	TxHash      common.Hash
+	TxIndex     uint64
+	Commit      bool
 }
 
 // GlobalFactory creates a tracer for one EVM execution. Applications can also
