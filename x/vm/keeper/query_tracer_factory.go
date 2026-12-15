@@ -8,6 +8,7 @@ import (
 	ethparams "github.com/ethereum/go-ethereum/params"
 
 	"github.com/cosmos/evm/x/vm/tracer/prestate"
+	"github.com/cosmos/evm/x/vm/types"
 )
 
 type queryTracerFactory struct {
@@ -39,6 +40,28 @@ func (f *queryTracerFactory) newTracer(name string, config json.RawMessage) (*tr
 		}
 	}
 	return tracer, nil
+}
+
+// ValidateNativeTracerConfig checks historical requests before replay. Walk mux
+// children explicitly: constructing a mux through geth would also execute JS.
+func ValidateNativeTracerConfig(name string, config json.RawMessage) error {
+	if name == "" || tracers.DefaultDirectory.IsJS(name) {
+		return nil
+	}
+	if name == "muxTracer" {
+		children, err := muxConfigs(config)
+		if err != nil {
+			return err
+		}
+		for child, cfg := range children {
+			if err := ValidateNativeTracerConfig(child, cfg); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	_, err := tracers.DefaultDirectory.New(name, &tracers.Context{}, config, types.GetEthChainConfig())
+	return err
 }
 
 func muxConfigs(config json.RawMessage) (map[string]json.RawMessage, error) {

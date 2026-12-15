@@ -30,6 +30,11 @@ type AppWithPendingTxStream interface {
 	RegisterPendingTxListener(listener func(common.Hash))
 }
 
+type JSONRPCApp interface {
+	AppWithPendingTxStream
+	backend.ReplayApp
+}
+
 // StartJSONRPC starts the JSON-RPC server
 func StartJSONRPC(
 	ctx context.Context,
@@ -38,7 +43,7 @@ func StartJSONRPC(
 	g *errgroup.Group,
 	config *serverconfig.Config,
 	indexer types.EVMTxIndexer,
-	app AppWithPendingTxStream,
+	app JSONRPCApp,
 	mempool backend.Mempool,
 ) (*http.Server, error) {
 	logger := srvCtx.Logger.With("module", "geth")
@@ -56,6 +61,7 @@ func StartJSONRPC(
 		clientCtx,
 		indexer,
 		mempool,
+		app,
 		backend.WithUnprotectedTxs(config.JSONRPC.AllowUnprotectedTxs),
 		backend.WithLogger(srvCtx.Logger),
 	)

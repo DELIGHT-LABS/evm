@@ -236,7 +236,7 @@ func calculateCumulativeGasFromEthResponse(meter storetypes.GasMeter, res *types
 // returning.
 //
 // For relevant discussion see: https://github.com/cosmos/cosmos-sdk/discussions/9072
-func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (_ *types.MsgEthereumTxResponse, err error) {
+func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (response *types.MsgEthereumTxResponse, err error) {
 	ctx, span := ctx.StartSpan(tracer, "ApplyTransaction", trace.WithAttributes(
 		attribute.String("hash", tx.Hash().String()),
 	))
@@ -254,12 +254,23 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (_ 
 		return nil, errorsmod.Wrap(err, "failed to return ethereum transaction as core message")
 	}
 
-	result, err := k.runTxCandidate(ctx, txCandidateInput{
+	var rpcHooks *tracing.Hooks
+	var result *txCandidateResult
+	if t := deliveryTraceFromContext(ctx); t != nil && t.prepared != nil && t.index == ctx.TxIndex() && t.targets[t.index].Hash == tx.Hash() {
+		rpcHooks = t.prepared.deferred.hooks
+		if diff := t.prepared.prestateDiff; diff != nil {
+			ctx = diff.ObserveWrites(ctx)
+		}
+		defer func() { t.finish(ctx, txConfig, result, err) }()
+	}
+
+	result, err = k.runTxCandidate(ctx, txCandidateInput{
 		preGas:   PreExecutionGasFromContext(ctx),
 		msg:      *msg,
 		tx:       tx,
 		cfg:      cfg,
 		txConfig: txConfig,
+		tracer:   rpcHooks,
 	})
 	if result != nil && (result.hookFailed || result.outOfGas) {
 		chargedGas := result.response.GasUsed

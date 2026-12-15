@@ -95,6 +95,9 @@ func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, trac
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 		deferred.state.StateDB = before
+	} else if ctx.IsReplay() {
+		before = k.preAnteState(traceCtx, input)
+		deferred.state.StateDB = before
 	}
 	var prestateDiff *prestate.Diff
 	if len(prestateTargets) != 0 || (input.isSimulation() && k.HasHooks() && input.overrides != nil) {

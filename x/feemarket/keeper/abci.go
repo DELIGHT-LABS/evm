@@ -25,6 +25,9 @@ func (k *Keeper) BeginBlock(ctx sdk.Context) error {
 	k.SetBaseFee(ctx, baseFee)
 
 	defer func() {
+		if ctx.IsReplay() {
+			return
+		}
 		floatBaseFee, err := baseFee.Float64()
 		if err != nil {
 			ctx.Logger().Error("error converting base fee to float64", "error", err.Error())
