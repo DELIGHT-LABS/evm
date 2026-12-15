@@ -472,7 +472,9 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 
 		tmpCtx := estimateCtx
 		input := callCandidate(vmtracer.ModeEstimateGas, args, msg, cfg, executionOverrides)
-		if fromType != types.RPC {
+		if fromType == types.RPC {
+			tmpCtx = withViewGasRetry(estimateCtx, gas < hi)
+		} else {
 			input.internalEstimate = true
 		}
 		candidate, candidateErr := k.runTxCandidate(tmpCtx, input)

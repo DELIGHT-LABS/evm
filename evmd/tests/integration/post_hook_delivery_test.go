@@ -42,6 +42,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/client"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
 
@@ -92,6 +93,8 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 		{"global_collector_policy_denial_applies_gas_floor", revertData, true, 100_000, false, nil},
 		{"global_collector_transfer_limit_charges_work_above_floor", limitData, true, 40_000, false, nil},
 		{"plain_Go_error_rejects_delivery_and_charges_full_gas", nil, false, 0, false, plainError},
+		{"joined_OOG_preserves_Go_error", nil, false, 0, false, errors.Join(sdkerrors.ErrOutOfGas, plainError)},
+		{"ABI_rejection_with_OOG_cause", revertData, false, 0, false, rpctypes.NewTxRejectError(sdkerrors.ErrOutOfGas, revertData)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key, err := crypto.GenerateKey()
