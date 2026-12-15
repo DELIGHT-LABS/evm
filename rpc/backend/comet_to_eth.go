@@ -303,13 +303,17 @@ func (b *Backend) ReceiptsFromCometBlock(
 		}
 
 		msgIndex := int(txResult.MsgIndex) // #nosec G115 -- checked for int overflow already
-		logs, err := evmtypes.DecodeMsgLogs(
-			blockRes.TxsResults[txResult.TxIndex].Data,
-			msgIndex,
-			uint64(resBlock.Block.Height), // #nosec G115 -- checked for int overflow already
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert tx result to eth receipt: %w", err)
+		result := blockRes.TxsResults[txResult.TxIndex]
+		logs := []*ethtypes.Log{}
+		// Block gas settlement can fail without returning any message response.
+		if result.Code == 0 || len(result.Data) != 0 || !evmtypes.TxExceedBlockGasLimit(result) {
+			logs, err = evmtypes.DecodeMsgLogs(
+				result.Data, msgIndex,
+				uint64(resBlock.Block.Height), // #nosec G115 -- checked for int overflow already
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to convert tx result to eth receipt: %w", err)
+			}
 		}
 
 		if txResult.EthTxIndex == -1 {

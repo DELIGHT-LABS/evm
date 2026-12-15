@@ -526,6 +526,43 @@ func TestReceiptsFromCometBlock(t *testing.T) {
 	}
 }
 
+func TestReceiptForBlockGasFailure(t *testing.T) {
+	backend := setupMockBackend(t)
+	msg := buildMsgEthereumTx(t)
+	block := &tmrpctypes.ResultBlock{Block: &tmtypes.Block{Header: tmtypes.Header{Height: 100}}}
+	backend.Indexer = &MockIndexer{txResults: map[common.Hash]*servertypes.TxResult{
+		msg.Hash(): {Height: 100, GasUsed: 100000, Failed: true},
+	}}
+	backend.QueryClient.QueryClient.(*mocks.EVMQueryClient).On("BaseFee", mock.Anything, mock.Anything).Return(&evmtypes.QueryBaseFeeResponse{}, nil)
+
+	const blockGasLog = "out of gas in location: block gas meter; gasWanted: 100000, gasUsed: 50000"
+	for _, tc := range []struct {
+		name   string
+		result abcitypes.ExecTxResult
+		ok     bool
+	}{
+		{"block gas exhausted", abcitypes.ExecTxResult{Code: 11, Log: blockGasLog, GasUsed: 50000}, true},
+		{"other out of gas", abcitypes.ExecTxResult{Code: 11, Log: "out of gas in location: WriteFlat"}, false},
+		{"successful ABCI result", abcitypes.ExecTxResult{Log: blockGasLog}, false},
+		{"corrupt nonempty response", abcitypes.ExecTxResult{Code: 11, Log: blockGasLog, Data: []byte{0xff}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results := &tmrpctypes.ResultBlockResults{Height: 100, TxsResults: []*abcitypes.ExecTxResult{&tc.result}}
+			receipts, err := backend.ReceiptsFromCometBlock(rpctypes.NewContextWithHeight(1), block, results, []*evmtypes.MsgEthereumTx{msg})
+			if !tc.ok {
+				require.ErrorContains(t, err, "failed to convert tx result to eth receipt")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, receipts, 1)
+			require.Equal(t, ethtypes.ReceiptStatusFailed, receipts[0].Status)
+			require.Equal(t, uint64(100000), receipts[0].GasUsed)
+			require.Equal(t, []*ethtypes.Log{}, receipts[0].Logs)
+			require.Equal(t, ethtypes.Bloom{}, receipts[0].Bloom)
+		})
+	}
+}
+
 // TestReceiptsLogIndexBlockGlobal asserts that after PatchTxResponses runs
 // on a block's ExecTxResults, ReceiptsFromCometBlock surfaces block-global
 // log.Index and eth-only log.TxIndex per the Ethereum JSON-RPC spec.

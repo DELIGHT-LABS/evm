@@ -1052,6 +1052,57 @@ func TestCallRPCVestingBalance(t *testing.T) {
 	}
 }
 
+func TestCallRPCMixedExecutionError(t *testing.T) {
+	f := setupCallRPCFixture(t)
+	to := common.HexToAddress("0x9876")
+	access := ethtypes.AccessList{{Address: to, StorageKeys: []common.Hash{}}}
+	mixed := fmt.Errorf("policy: %w", errors.Join(traceDenial{}, encodedInfrastructure{}))
+	var startErr, finalErr, preErr error
+	f.keeper.SetSimulationPreValidator(func(sdk.Context, core.Message) (uint64, error) {
+		return 0, preErr
+	})
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		journal := raw.(vmglobal.Collector)
+		return ctx, &finalizingTrace{
+			Collector: journal,
+			start: func(*tracing.VMContext) {
+				if info.Message.GasLimit == params.TxGas {
+					journal.LatchError(startErr)
+				}
+			},
+			finalize: func(*ethtypes.Receipt, error) error { return finalErr },
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		failure *error
+	}{
+		{"pre-validation", &preErr},
+		{"upfront gas validation", &startErr},
+		{"finalization", &finalErr},
+		{"post hook", &f.hooks.failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*tc.failure = mixed
+			defer func() { *tc.failure = nil }()
+			for _, method := range []string{"eth_call", "eth_estimateGas", "debug_traceCall"} {
+				args := vmtypes.TransactionArgs{To: &to, AccessList: &access}
+				if startErr != nil && method != "eth_estimateGas" {
+					gas := hexutil.Uint64(params.TxGas)
+					args.Gas = &gas
+				}
+				err := f.client.Call(nil, method, args, f.height)
+				require.ErrorContains(t, err, mixed.Error(), method)
+				var data rpc.DataError
+				if errors.As(err, &data) {
+					require.Nil(t, data.ErrorData(), method)
+				}
+			}
+		})
+	}
+}
+
 func TestCallRPCBlockFeeParity(t *testing.T) {
 	f := newCallRPCFixture(t)
 	market := f.app.GetFeeMarketKeeper()
