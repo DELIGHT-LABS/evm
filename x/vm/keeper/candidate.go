@@ -14,6 +14,7 @@ import (
 
 	rpctypes "github.com/cosmos/evm/rpc/types"
 	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/store/overrides"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	"github.com/cosmos/evm/x/vm/types"
 
@@ -40,15 +41,20 @@ func (input *txCandidateInput) isSimulation() bool {
 	return input.mode == vmtracer.ModeCall || input.mode == vmtracer.ModeTraceCall || input.mode == vmtracer.ModeEstimateGas
 }
 
+func (input *txCandidateInput) hasGasPrice() bool {
+	return input.msg.GasPrice != nil && input.msg.GasPrice.Sign() > 0
+}
+
 // txCandidateResult holds EVM execution results, extended with receipt and hook
 // data during transaction processing.
 type txCandidateResult struct {
 	messageResult
-	receipt    *ethtypes.Receipt
-	hookGas    uint64
-	outOfGas   bool
-	hookFailed bool
-	traceState *statedb.StateDB
+	receipt        *ethtypes.Receipt
+	hookGas        uint64
+	outOfGas       bool
+	hookFailed     bool
+	traceState     *statedb.StateDB
+	traceOverrides overrides.Result
 }
 
 func (r *txCandidateResult) setChargedGas(gas uint64) {
@@ -62,7 +68,14 @@ func (k *Keeper) runTxCandidate(ctx sdk.Context, input txCandidateInput) (*txCan
 	if input.cfg == nil {
 		return nil, fmt.Errorf("nil EVM config")
 	}
-	if !input.isSimulation() || input.internalEstimate {
+	if !input.isSimulation() {
+		return k.executeTxCandidate(ctx, input)
+	}
+	var tracker *overrides.Tracker
+	if k.HasHooks() && input.overrides != nil {
+		ctx, tracker = k.trackSimulationOverrides(ctx, input)
+	}
+	if input.internalEstimate {
 		return k.executeTxCandidate(ctx, input)
 	}
 
@@ -70,6 +83,9 @@ func (k *Keeper) runTxCandidate(ctx sdk.Context, input txCandidateInput) (*txCan
 	var result *txCandidateResult
 	if err == nil {
 		result, err = k.executeTxCandidate(ctx, input)
+		if result != nil && input.tracer != nil {
+			result.traceOverrides.Tracker = tracker
+		}
 	}
 	return result, types.MarkMixedExecutionError(err)
 }
@@ -120,13 +136,20 @@ func (k *Keeper) executeTxCandidate(parentCtx sdk.Context, input txCandidateInpu
 	if journalOnly {
 		if response.Failed() {
 			stateDB.RevertToSnapshot(traceSnapshot)
+		} else {
+			stateDB.PrepareTraceResult()
 		}
+		// Refunds update the final trace state, not the finalized execution journal.
+		stateDB.DetachTracerManager()
 		result.traceState = stateDB
 		return result, nil
 	}
 
 	traceCtx := parentCtx
 	if input.isSimulation() && traced {
+		result.traceOverrides.Reverted = true
+		// Ante writes survive even when the hook cache is discarded.
+		result.traceOverrides.Store = parentCtx.MultiStore()
 		defer func() {
 			result.traceState = statedb.New(traceCtx, k, input.txConfig)
 		}()
@@ -170,6 +193,10 @@ func (k *Keeper) executeTxCandidate(parentCtx sdk.Context, input txCandidateInpu
 	}
 	if !result.hookFailed {
 		traceCtx = activeCtx
+		if input.isSimulation() && traced {
+			result.traceOverrides.Store = activeCtx.MultiStore()
+			result.traceOverrides.Reverted = !evmSucceeded
+		}
 		if !input.isSimulation() {
 			commitCandidate()
 		}

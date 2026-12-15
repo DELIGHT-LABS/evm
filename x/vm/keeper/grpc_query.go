@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	ethparams "github.com/ethereum/go-ethereum/params"
@@ -27,12 +29,14 @@ import (
 	"github.com/cosmos/evm/utils"
 	evmante "github.com/cosmos/evm/x/vm/ante"
 	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/store/overrides"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	"github.com/cosmos/evm/x/vm/types"
 
 	sdkmath "cosmossdk.io/math"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
 
 var _ types.QueryServer = Keeper{}
@@ -580,6 +584,50 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	return &types.EstimateGasResponse{Gas: hi}, nil
 }
 
+// Journal-only simulations retain overrides and SSTOREs in the live StateDB.
+// Only simulations with hooks need to resolve writes across SDK caches.
+func (k *Keeper) trackSimulationOverrides(ctx sdk.Context, input txCandidateInput) (sdk.Context, *overrides.Tracker) {
+	accounts := *input.overrides
+	tracked := make(map[common.Address]overrides.Fields)
+	for addr, account := range accounts {
+		if account.State != nil || (account.StateDiff != nil && len(*account.StateDiff) != 0) {
+			tracked[addr] = overrides.TrackStorage
+		}
+		if account.Code != nil {
+			tracked[addr] |= overrides.TrackCode
+		}
+		// Sender fee and nonce preparation survive execution rollback.
+		if addr != input.msg.From {
+			if account.Nonce != nil {
+				tracked[addr] |= overrides.TrackNonce
+			}
+			if account.Balance != nil && *account.Balance != nil {
+				tracked[addr] |= overrides.TrackBalance
+			}
+		}
+	}
+	if len(tracked) == 0 {
+		return ctx, nil
+	}
+	ctx = statedb.WithStorageOverrides(ctx, k.storeKey, func(addr common.Address) statedb.Storage {
+		if state := accounts[addr].State; state != nil {
+			return *state
+		}
+		return nil
+	})
+	cfg := overrides.Config{Store: k.storeKey, Codec: k.cdc, Overrides: tracked}
+	if input.tracer != nil {
+		cfg.Slots = func(addr common.Address) map[common.Hash]common.Hash {
+			account := accounts[addr]
+			if slots := cmp.Or(account.State, account.StateDiff); slots != nil {
+				return *slots
+			}
+			return nil
+		}
+	}
+	return overrides.TrackWrites(ctx, cfg)
+}
+
 // prepareSimulation mirrors the stateful part of ante in a disposable branch.
 // Estimate already materialized the sender overrides to cap its search by funds.
 func (k *Keeper) prepareSimulation(parent sdk.Context, input *txCandidateInput) (sdk.Context, error) {
@@ -903,6 +951,29 @@ func (k *Keeper) traceCandidate(ctx sdk.Context, input txCandidateInput, config 
 	finalState := result.traceState
 	if !input.isSimulation() {
 		finalState = statedb.New(prepared.ctx, k, input.txConfig)
+	} else if msg := input.msg; input.hasGasPrice() && result.response.GasUsed < msg.GasLimit {
+		// Return unused fees only after hooks settle, in the same disposable
+		// state the tracer reads. Journal-only calls never flush to the SDK.
+		unused := msg.GasLimit - result.response.GasUsed
+		if k.HasHooks() {
+			if err := k.RefundGas(finalState.GetContext(), msg, unused, types.GetEVMCoinDenom()); err != nil {
+				return nil, false, err
+			}
+		} else {
+			refund, err := utils.Uint256FromBigInt(gasRefundAmount(unused, msg.GasPrice))
+			if err != nil {
+				return nil, false, err
+			}
+			// Only regular collection credited the module account up front.
+			if !k.virtualFeeCollection {
+				collector := common.BytesToAddress(k.accountKeeper.GetModuleAddress(authtypes.FeeCollectorName))
+				if finalState.GetBalance(collector).Lt(refund) {
+					return nil, false, fmt.Errorf("fee collector cannot refund unused gas: %w", core.ErrInsufficientFunds)
+				}
+				finalState.SubBalance(collector, refund, tracing.BalanceChangeTransfer)
+			}
+			finalState.AddBalance(msg.From, refund, tracing.BalanceIncreaseGasReturn)
+		}
 	}
 	traceResult, err := prepared.result(result, finalState)
 	return traceResult, true, err

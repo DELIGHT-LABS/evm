@@ -6,11 +6,14 @@ import (
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/native"
 	ethparams "github.com/ethereum/go-ethereum/params"
+
+	"github.com/cosmos/evm/x/vm/tracer/prestate"
 )
 
 type queryTracerFactory struct {
-	context     *tracers.Context
-	chainConfig *ethparams.ChainConfig
+	context         *tracers.Context
+	chainConfig     *ethparams.ChainConfig
+	prestateTargets []prestate.Target
 }
 
 func (f *queryTracerFactory) newTracer(name string, config json.RawMessage) (*tracers.Tracer, error) {
@@ -21,8 +24,19 @@ func (f *queryTracerFactory) newTracer(name string, config json.RawMessage) (*tr
 	if err != nil {
 		return nil, err
 	}
-	if name == "callTracerLegacy" {
+	switch name {
+	case "callTracerLegacy":
 		finalizeLegacyCallTrace(tracer)
+	case "prestateTracer":
+		if len(config) > 0 {
+			var options native.PrestateTracerConfig
+			if err := json.Unmarshal(config, &options); err != nil {
+				return nil, err
+			}
+			if options.DiffMode {
+				f.prestateTargets = append(f.prestateTargets, prestate.Target{Tracer: tracer, Options: options})
+			}
+		}
 	}
 	return tracer, nil
 }
