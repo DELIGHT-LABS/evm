@@ -1,0 +1,57 @@
+package keeper
+
+import (
+	"encoding/json"
+
+	"github.com/ethereum/go-ethereum/eth/tracers"
+	"github.com/ethereum/go-ethereum/eth/tracers/native"
+	ethparams "github.com/ethereum/go-ethereum/params"
+)
+
+type queryTracerFactory struct {
+	context     *tracers.Context
+	chainConfig *ethparams.ChainConfig
+}
+
+func (f *queryTracerFactory) newTracer(name string, config json.RawMessage) (*tracers.Tracer, error) {
+	if name == "muxTracer" {
+		return f.newMux(config)
+	}
+	tracer, err := tracers.DefaultDirectory.New(name, f.context, config, f.chainConfig)
+	if err != nil {
+		return nil, err
+	}
+	if name == "callTracerLegacy" {
+		finalizeLegacyCallTrace(tracer)
+	}
+	return tracer, nil
+}
+
+func muxConfigs(config json.RawMessage) (map[string]json.RawMessage, error) {
+	if len(config) == 0 {
+		return nil, nil
+	}
+	var configs map[string]json.RawMessage
+	if err := json.Unmarshal(config, &configs); err != nil {
+		return nil, err
+	}
+	return configs, nil
+}
+
+func (f *queryTracerFactory) newMux(config json.RawMessage) (*tracers.Tracer, error) {
+	configs, err := muxConfigs(config)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(configs))
+	children := make([]*tracers.Tracer, 0, len(configs))
+	for name, config := range configs {
+		child, err := f.newTracer(name, config)
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+		children = append(children, child)
+	}
+	return native.NewMuxTracer(names, children)
+}
