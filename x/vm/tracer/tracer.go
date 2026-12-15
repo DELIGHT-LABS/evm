@@ -6,6 +6,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
+
+	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 // Tracer is the common contract for global and session tracers managed during
@@ -98,4 +100,10 @@ type Journal interface {
 	LatchError(error)
 	Error() error
 	ExecutionError() error
+
+	// FinalizeExecution checks the root execution after OnTxEnd, before commit
+	// and post-transaction hooks. The receipt contains only provisional GasUsed.
+	// Gas consumed here is not added to transaction GasUsed. Limit checks to
+	// the in-memory journal; use metered hooks for chargeable work.
+	FinalizeExecution(ctx sdk.Context, receipt *ethtypes.Receipt, vmErr error) error
 }

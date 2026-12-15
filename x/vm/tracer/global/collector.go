@@ -13,6 +13,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
+
+	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 // Collector retains attempts, raw facts and current call outcomes in one
@@ -96,6 +98,11 @@ func (c *txTraceCollector) Hooks() *tracing.Hooks {
 			})
 		},
 	}
+}
+
+// FinalizeExecution leaves final checks to applications embedding the collector.
+func (*txTraceCollector) FinalizeExecution(sdk.Context, *ethtypes.Receipt, error) error {
+	return nil
 }
 
 func (c *txTraceCollector) Error() error {

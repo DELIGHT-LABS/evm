@@ -592,6 +592,12 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	leftoverGas = msg.GasLimit - gasUsed
 
 	finishTx()
+	if ownsTxBoundary {
+		if journal := manager.Journal(); journal != nil && manager.ExecutionError() == nil {
+			manager.LatchError(journal.FinalizeExecution(ctx, &ethtypes.Receipt{GasUsed: gasUsed}, vmErr))
+		}
+	}
+
 	// if the execution reverted, we return the revert reason as the return data
 	if vmError == vm.ErrExecutionReverted.Error() {
 		ret = evm.ReturnData()
