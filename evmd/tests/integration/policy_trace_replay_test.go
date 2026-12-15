@@ -38,9 +38,17 @@ func (e encodedObserver) Unwrap() []error { return []error{encodedInfrastructure
 
 type finalizingTrace struct {
 	vmglobal.Collector
-	failure error
-	start   func(*tracing.VMContext)
-	end     func(error)
+	failure  error
+	start    func(*tracing.VMContext)
+	end      func(error)
+	finalize func(*ethtypes.Receipt, error) error
+}
+
+func (t *finalizingTrace) FinalizeExecution(ctx sdk.Context, receipt *ethtypes.Receipt, err error) error {
+	if t.finalize != nil {
+		return t.finalize(receipt, err)
+	}
+	return t.Collector.FinalizeExecution(ctx, receipt, err)
 }
 
 func (t *finalizingTrace) Hooks() *tracing.Hooks {

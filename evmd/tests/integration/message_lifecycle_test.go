@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -65,9 +67,20 @@ func TestApplyMessageReaderLifecycle(t *testing.T) {
 			if tc.gas == 1 {
 				cause = traceDenial{}
 			}
-			manager.InstallGlobal(&finalizingTrace{Collector: collector, failure: cause, end: func(err error) {
-				ends = append(ends, err)
-			}})
+			var finalized int
+			manager.InstallGlobal(&finalizingTrace{
+				Collector: collector,
+				failure:   cause,
+				end:       func(err error) { ends = append(ends, err) },
+				finalize: func(receipt *types.Receipt, err error) error {
+					require.Len(t, ends, 1)
+					require.NoError(t, err)
+					require.Positive(t, receipt.GasUsed)
+					require.Empty(t, keeper.GetState(ctx, target, common.Hash{}))
+					finalized++
+					return nil
+				},
+			})
 			txConfig := statedb.NewEmptyTxConfig()
 			parentDB := statedb.New(ctx, keeper, txConfig)
 			parentDB.SetCode(probe, types.AddressToDelegation(parentImpl), tracing.CodeChangeUnspecified)
@@ -101,6 +114,11 @@ func TestApplyMessageReaderLifecycle(t *testing.T) {
 			}
 
 			response, err := keeper.ApplyMessageWithConfig(ctx, db, msg, hooks, true, tc.nested, cfg, txConfig, false, overrides)
+			if tc.override || tc.nested || tc.gas == 1 {
+				require.Zero(t, finalized)
+			} else {
+				require.Equal(t, 1, finalized)
+			}
 
 			wantAddresses := []common.Address{parentImpl, nextImpl}
 			wantOutput := []byte{0x43}
@@ -151,5 +169,65 @@ func TestApplyMessageReaderLifecycle(t *testing.T) {
 			}
 			require.Equal(t, wantAddresses, codeAddresses)
 		})
+	}
+}
+
+func TestApplicationFinalizationBeforeInternalCommit(t *testing.T) {
+	sender := common.HexToAddress("0x1234")
+	target := common.HexToAddress("0x5678")
+	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(sender.Bytes()))
+	keeper := nw.App.GetEVMKeeper()
+	var outcomes []error
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		return ctx, &finalizingTrace{
+			Collector: raw.(vmglobal.Collector),
+			finalize: func(_ *types.Receipt, err error) error {
+				outcomes = append(outcomes, err)
+				return traceDenial{}
+			},
+		}
+	})
+	for _, tc := range []struct {
+		code string
+		want error
+	}{
+		{"0x600160005500", nil},
+		{"0x60006000fd", vm.ErrExecutionReverted},
+		{"0x5b600056", vm.ErrOutOfGas},
+	} {
+		ctx, _ := nw.GetContext().CacheContext()
+		db := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
+		db.SetCode(target, common.FromHex(tc.code), tracing.CodeChangeUnspecified)
+		outcomes = nil
+		res, err := keeper.CallEVMWithData(ctx, db, sender, &target, nil, true, false, big.NewInt(100_000))
+		require.ErrorIs(t, err, traceDenial{})
+		require.Equal(t, []byte{0xde, 0xad}, res.Ret)
+		require.Equal(t, []error{tc.want}, outcomes)
+		require.Empty(t, keeper.GetState(ctx, target, common.Hash{}))
+	}
+}
+
+func TestViewPreservesObserverFailureBeforeGasValidation(t *testing.T) {
+	sender := common.HexToAddress("0x1234")
+	target := common.HexToAddress("0x5678")
+	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(sender.Bytes()))
+	keeper := nw.App.GetEVMKeeper()
+	failure := errors.New("observer unavailable")
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		journal := raw.(vmglobal.Collector)
+		return ctx, &finalizingTrace{
+			Collector: journal,
+			start:     func(*tracing.VMContext) { journal.LatchError(failure) },
+			finalize: func(*types.Receipt, error) error {
+				t.Fatal("must not finalize after an observer failure")
+				return nil
+			},
+		}
+	})
+	for _, gas := range []int64{1, 100_000} {
+		_, err := keeper.CallEVMViewWithData(nw.GetContext(), sender, &target, nil, big.NewInt(gas))
+		require.ErrorIs(t, err, failure)
 	}
 }

@@ -54,7 +54,10 @@ func TestDomainFailurePreservesAuthorizationRefund(t *testing.T) {
 			case "tracer":
 				keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
 					ctx, raw := vmglobal.TxTraceFactory(ctx, info)
-					return ctx, &finalizingTrace{Collector: raw.(vmglobal.Collector), failure: traceDenial{}}
+					return ctx, &finalizingTrace{
+						Collector: raw.(vmglobal.Collector),
+						finalize:  func(*ethtypes.Receipt, error) error { return traceDenial{} },
+					}
 				})
 			case "hook":
 				keeper.SetHooks(deliveryPostHook(func(ctx sdk.Context, receipt *ethtypes.Receipt) error {
