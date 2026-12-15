@@ -28,7 +28,7 @@ func TestPrepareCallEVMTracingReusesContextManager(t *testing.T) {
 		return factoryCtx, nil
 	})
 
-	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -68,7 +68,7 @@ func TestPrepareCallEVMTracingPrefersStateDBManager(t *testing.T) {
 		return factoryCtx, nil
 	})
 
-	actualCtx, hooks := k.prepareCallEVMTracing(callCtx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(callCtx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -94,7 +94,7 @@ func TestPrepareCallEVMTracingReplacesInactiveManagers(t *testing.T) {
 		return factoryCtx, nil
 	})
 
-	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -116,7 +116,7 @@ func TestPrepareCallEVMTracingUsesActiveContextManagerOverInactiveStateDBManager
 	defer activeManager.Hooks().OnExit(0, nil, 0, nil, false)
 	ctx = vmtracer.WithManager(ctx, activeManager)
 
-	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)

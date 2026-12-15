@@ -18,6 +18,7 @@ func (k Keeper) prepareCallEVMTracing(
 	msg core.Message,
 	txConfig statedb.TxConfig,
 	commit bool,
+	mode vmtracer.ExecutionMode,
 ) (sdk.Context, *tracing.Hooks) {
 	if stateDB == nil {
 		return ctx, nil
@@ -33,7 +34,7 @@ func (k Keeper) prepareCallEVMTracing(
 		return ctx, manager.NestedHooks()
 	}
 
-	ctx, hooks := k.prepareTracing(ctx, txCandidateInput{msg: msg, txConfig: txConfig, mode: vmtracer.ModeInternal}, commit)
+	ctx, hooks := k.prepareTracing(ctx, txCandidateInput{msg: msg, txConfig: txConfig, mode: mode}, commit)
 	manager, _ := vmtracer.FromContext(ctx)
 	stateDB.AttachTracerManager(manager)
 	return ctx, hooks

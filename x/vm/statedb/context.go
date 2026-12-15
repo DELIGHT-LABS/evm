@@ -1,12 +1,44 @@
 package statedb
 
 import (
+	"github.com/ethereum/go-ethereum/common"
+
 	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
 
 	"github.com/cosmos/cosmos-sdk/store/v2/cachemulti"
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
+
+type storageOverridesKey struct{}
+
+type storageOverrides struct {
+	storeKey storetypes.StoreKey
+	lookup   func(common.Address) Storage
+	baseline *StateDB
+}
+
+// WithStorageOverrides supplies full storage replacements to simulation views.
+// A nil lookup result means ordinary SDK storage; an empty map masks all slots.
+func WithStorageOverrides(ctx sdk.Context, key storetypes.StoreKey, lookup func(common.Address) Storage) sdk.Context {
+	return ctx.WithValue(storageOverridesKey{}, &storageOverrides{storeKey: key, lookup: lookup})
+}
+
+// WithStorageBaseline distinguishes the request's account and storage overrides
+// from live EVM writes. Only the former can be superseded by later hook writes.
+func WithStorageBaseline(ctx sdk.Context, db *StateDB) sdk.Context {
+	if current := storageOverridesFromContext(ctx); current != nil {
+		base := *current
+		base.baseline = db
+		return ctx.WithValue(storageOverridesKey{}, &base)
+	}
+	return ctx
+}
+
+func storageOverridesFromContext(ctx sdk.Context) *storageOverrides {
+	overrides, _ := ctx.Value(storageOverridesKey{}).(*storageOverrides)
+	return overrides
+}
 
 type nativeSnapshotKey struct{}
 
