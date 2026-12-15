@@ -1,6 +1,8 @@
 package keeper
 
 import (
+	"github.com/ethereum/go-ethereum/core/vm"
+
 	"github.com/cosmos/evm/x/vm/statedb"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -18,6 +20,31 @@ func WithEVMViewState(ctx sdk.Context, live *statedb.StateDB) sdk.Context {
 func evmViewStateFromContext(ctx sdk.Context) *statedb.StateDB {
 	live, _ := ctx.Value(evmViewStateKey{}).(*statedb.StateDB)
 	return live
+}
+
+// Nested views inherit the full precompile set after state overrides.
+type overriddenPrecompilesKey struct{}
+
+func withOverriddenPrecompiles(ctx sdk.Context, precompiles vm.PrecompiledContracts) sdk.Context {
+	return ctx.WithValue(overriddenPrecompilesKey{}, precompiles)
+}
+
+func overriddenPrecompilesFromContext(ctx sdk.Context) vm.PrecompiledContracts {
+	precompiles, _ := ctx.Value(overriddenPrecompilesKey{}).(vm.PrecompiledContracts)
+	return precompiles
+}
+
+type preExecutionGasKey struct{}
+
+// WithPreExecutionGas records the total cost of successful application checks
+// for this transaction's single Ethereum message, before the ante meter resets.
+func WithPreExecutionGas(ctx sdk.Context, gas uint64) sdk.Context {
+	return ctx.WithValue(preExecutionGasKey{}, gas)
+}
+
+func PreExecutionGasFromContext(ctx sdk.Context) uint64 {
+	gas, _ := ctx.Value(preExecutionGasKey{}).(uint64)
+	return gas
 }
 
 type viewGasRetryKey struct{}

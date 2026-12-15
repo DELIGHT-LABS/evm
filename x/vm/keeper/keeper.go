@@ -76,7 +76,8 @@ type Keeper struct {
 	// Tracer used to collect execution traces from the EVM transaction execution
 	tracer string
 	// globalTracerFactories are application-provided, per-execution tracers.
-	globalTracerFactories []vmtracer.GlobalFactory
+	globalTracerFactories  []vmtracer.GlobalFactory
+	simulationPreValidator func(sdk.Context, core.Message) (uint64, error)
 
 	hooks types.EvmHooks
 	// EVM Hooks for tx post-processing
@@ -264,6 +265,13 @@ func (k *Keeper) estimatePostTxProcessing(
 // HasHooks returns true if hooks are set
 func (k *Keeper) HasHooks() bool {
 	return k.hooks != nil
+}
+
+// SetSimulationPreValidator mirrors application ante checks before RPC fee and
+// nonce preparation. Return the same cost as WithPreExecutionGas on success.
+// Use types.NewEstimateGasBudgetError only for retryable budget shortfalls.
+func (k *Keeper) SetSimulationPreValidator(validate func(sdk.Context, core.Message) (uint64, error)) {
+	k.simulationPreValidator = validate
 }
 
 // ----------------------------------------------------------------------------

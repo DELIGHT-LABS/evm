@@ -299,10 +299,10 @@ func (b *Backend) TraceCall(
 	}
 
 	// Use the block height as context for the query
-	ctxWithHeight := rpctypes.ContextWithHeight(ctx, contextHeight)
+	ctxWithHeight := rpctypes.WithQueryErrorCapture(rpctypes.ContextWithHeight(ctx, contextHeight))
 	traceResult, err := b.QueryClient.TraceCall(ctxWithHeight, &traceCallRequest)
 	if err != nil {
-		return nil, err
+		return nil, resolveTxRejectError(rpctypes.FromQueryError(ctxWithHeight, err))
 	}
 
 	// Response format is unknown due to custom tracer config param

@@ -153,6 +153,56 @@ func newCallRPCFixture(t *testing.T) callRPCFixture {
 	}
 }
 
+func TestPreExecutionGasDelivery(t *testing.T) {
+	f := newCallRPCFixture(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	to := common.HexToAddress("0x5678")
+	args := vmtypes.TransactionArgs{From: &sender, To: &to}
+	const cost = 12_345
+	f.keeper.SetSimulationPreValidator(func(_ sdk.Context, msg core.Message) (uint64, error) {
+		if msg.GasLimit == params.TxGas {
+			return 0, vmtypes.NewEstimateGasBudgetError(sdkerrors.ErrOutOfGas)
+		}
+		return cost, nil
+	})
+	var estimate hexutil.Uint64
+	require.NoError(t, f.client.Call(&estimate, "eth_estimateGas", args, f.height))
+	require.EqualValues(t, params.TxGas+cost, estimate)
+	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(sender.Bytes()))
+	signer := ethtypes.LatestSignerForChainID(nw.GetEIP155ChainID())
+	tx, err := ethtypes.SignNewTx(key, signer,
+		&ethtypes.LegacyTx{To: &to, Gas: uint64(estimate), GasPrice: big.NewInt(params.InitialBaseFee)})
+	require.NoError(t, err)
+	var msg vmtypes.MsgEthereumTx
+	require.NoError(t, msg.FromSignedEthereumTx(tx, signer))
+	enc := nw.GetEncodingConfig()
+	wrapped, err := msg.BuildTx(enc.TxConfig.NewTxBuilder(), nw.GetBaseDenom())
+	require.NoError(t, err)
+	raw, err := enc.TxConfig.TxEncoder()(wrapped)
+	require.NoError(t, err)
+	ante := func(check bool, gas uint64) (sdk.Context, error) {
+		ctx, _ := nw.GetContext().CacheContext()
+		ctx = vmkeeper.WithPreExecutionGas(ctx.WithTxBytes(raw).WithIsCheckTx(check), gas)
+		return nw.App.GetAnteHandler()(ctx, wrapped, false)
+	}
+	for _, check := range []bool{true, false} {
+		for _, extra := range []uint64{cost + 1, ^uint64(0)} {
+			_, err := ante(check, extra)
+			require.ErrorIs(t, err, sdkerrors.ErrOutOfGas)
+		}
+	}
+	ctx, err := ante(false, cost)
+	require.NoError(t, err)
+	result, err := nw.App.GetEVMKeeper().ApplyTransaction(ctx, tx)
+	require.NoError(t, err)
+	require.False(t, result.Failed())
+	require.EqualValues(t, estimate, result.GasUsed)
+	require.EqualValues(t, estimate, result.MaxUsedGas)
+	require.EqualValues(t, estimate, ctx.GasMeter().GasConsumed())
+}
+
 func TestEstimateGasRPCPreservesExecutionOutcome(t *testing.T) {
 	fixture := setupCallRPCFixture(t)
 	keeper, target, hooks := fixture.keeper, fixture.target, fixture.hooks

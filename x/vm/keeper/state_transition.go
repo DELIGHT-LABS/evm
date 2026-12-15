@@ -255,6 +255,7 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (_ 
 	}
 
 	result, err := k.runTxCandidate(ctx, txCandidateInput{
+		preGas:   PreExecutionGasFromContext(ctx),
 		msg:      *msg,
 		tx:       tx,
 		cfg:      cfg,
@@ -345,36 +346,10 @@ func (k *Keeper) applyMessage(ctx sdk.Context, stateDB *statedb.StateDB, msg cor
 	return k.executeMessage(ctx, stateDB, txCandidateInput{msg: msg, cfg: cfg, txConfig: txConfig, tracer: tracingHooks}, commit, callFromPrecompile, internal)
 }
 
-// ApplyMessageWithConfig computes the new state by applying the given message against the existing state.
-// If the message fails, the VM execution error with the reason will be returned to the client
-// and the transaction won't be committed to the store.
-//
-// # Reverted state
-//
-// The snapshot and rollback are supported by the `statedb.StateDB`.
-//
-// # Different Callers
-//
-// It's called in three scenarios:
-// 1. `ApplyTransaction`, in the transaction processing flow.
-// 2. `EthCall/EthEstimateGas` grpc query handler.
-// 3. Called by other native modules directly.
-//
-// # Prechecks and Preprocessing
-//
-// All relevant state transition prechecks for the MsgEthereumTx are performed on the AnteHandler,
-// prior to running the transaction against the state. The prechecks run are the following:
-//
-// 1. the nonce of the message caller is correct
-// 2. caller has enough balance to cover transaction fee(gaslimit * gasprice)
-// 3. the amount of gas required is available in the block
-// 4. the purchased gas is enough to cover intrinsic usage
-// 5. there is no overflow when calculating intrinsic gas
-// 6. caller has enough balance to cover asset transfer for **topmost** call
-//
-// The preprocessing steps performed by the AnteHandler are:
-//
-// 1. set up the initial access list (iff fork > Berlin)
+// ApplyMessageWithConfig executes a single message using the caller's StateDB
+// and configuration. The caller is responsible for transaction prechecks and
+// state isolation. Transaction delivery and RPC simulations use runTxCandidate
+// to manage receipts, post-transaction hooks and gas settlement.
 //
 // # Tracer parameter
 //
@@ -390,11 +365,19 @@ func (k *Keeper) applyMessage(ctx sdk.Context, stateDB *statedb.StateDB, msg cor
 // cache context when called from a precompile. If commit is false, leave the
 // supplied StateDB uncommitted.
 func (k *Keeper) ApplyMessageWithConfig(ctx sdk.Context, stateDB *statedb.StateDB, msg core.Message, tracingHooks *tracing.Hooks, commit bool, callFromPrecompile bool, cfg *statedb.EVMConfig, txConfig statedb.TxConfig, internal bool, overrides *rpctypes.StateOverride) (*types.MsgEthereumTxResponse, error) {
+	ctx = k.prepareOverrideContext(ctx, overrides)
 	result, err := k.executeMessage(ctx, stateDB, txCandidateInput{msg: msg, cfg: cfg, txConfig: txConfig, tracer: tracingHooks, overrides: overrides}, commit, callFromPrecompile, internal)
 	return result.response, err
 }
 
-func (k *Keeper) applyStateOverrides(ctx sdk.Context, stateDB *statedb.StateDB, rules params.Rules, overrides *rpctypes.StateOverride) (vm.PrecompiledContracts, error) {
+// prepareOverrideContext binds a fresh map for StateOverride.Apply to update
+// in place. Never apply moves to a map inherited from another execution.
+func (k *Keeper) prepareOverrideContext(ctx sdk.Context, overrides *rpctypes.StateOverride) sdk.Context {
+	if overrides == nil {
+		return ctx
+	}
+	blockTime := uint64(ctx.BlockTime().Unix()) // #nosec G115 -- matches EVM block time
+	rules := types.GetEthChainConfig().Rules(big.NewInt(ctx.BlockHeight()), true, blockTime)
 	precompiles := vm.ActivePrecompiledContracts(rules)
 	params := k.GetParams(ctx)
 	for _, precompileAddr := range params.ActiveStaticPrecompiles {
@@ -403,16 +386,13 @@ func (k *Keeper) applyStateOverrides(ctx sdk.Context, stateDB *statedb.StateDB, 
 			precompiles[address] = precompile
 		}
 	}
-	if err := overrides.Apply(stateDB, precompiles); err != nil {
-		return nil, err
-	}
-	return precompiles, nil
+	return withOverriddenPrecompiles(ctx, precompiles)
 }
 
 // executeMessage runs the shared EVM core. Only direct callers commit here.
 func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input txCandidateInput, commit, callFromPrecompile, internal bool) (_ messageResult, err error) {
 	msg, cfg, txConfig := input.msg, input.cfg, input.txConfig
-	tracingHooks, overrides, tx := input.tracer, input.overrides, input.tx
+	tracingHooks, tx := input.tracer, input.tx
 	var (
 		ret   []byte // return bytes from evm execution
 		vmErr error  // vm errors do not effect consensus and are therefore not assigned to err
@@ -430,7 +410,11 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 		return messageResult{}, types.ErrNilStateDB
 	}
 	ethCfg := types.GetEthChainConfig()
-	evm, restoreCodeReader := k.newEVMWithOverridePrecompiles(ctx, msg, cfg, tracingHooks, stateDB, overrides == nil)
+	precompiles := overriddenPrecompilesFromContext(ctx)
+	if err := input.overrides.Apply(stateDB, precompiles); err != nil {
+		return messageResult{}, errorsmod.Wrap(err, "failed to apply state override")
+	}
+	evm, restoreCodeReader := k.newEVMWithOverridePrecompiles(ctx, msg, cfg, tracingHooks, stateDB, precompiles == nil)
 	defer func() {
 		if restoreCodeReader != nil {
 			restoreCodeReader()
@@ -438,11 +422,7 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	}()
 	// Gas limit suffices for the floor data cost (EIP-7623)
 	rules := ethCfg.Rules(evm.Context.BlockNumber, true, evm.Context.Time)
-	if overrides != nil {
-		precompiles, err := k.applyStateOverrides(ctx, stateDB, rules, overrides)
-		if err != nil {
-			return messageResult{}, errorsmod.Wrap(err, "failed to apply state override")
-		}
+	if precompiles != nil {
 		evm.WithPrecompiles(precompiles)
 	}
 
