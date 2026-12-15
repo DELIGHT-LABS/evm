@@ -31,12 +31,13 @@ func (k Keeper) prepareTracing(
 	manager := vmtracer.New(base)
 	ctx = vmtracer.WithManager(ctx, manager)
 	execution := vmtracer.ExecutionInfo{
-		Mode:        input.mode,
-		PostTxHooks: k.HasHooks() && input.mode != vmtracer.ModeInternal && input.mode != vmtracer.ModeView,
-		Message:     msg,
-		TxHash:      txConfig.TxHash,
-		TxIndex:     uint64(txConfig.TxIndex),
-		Commit:      commit,
+		Mode:            input.mode,
+		PreExecutionGas: input.preGas,
+		PostTxHooks:     k.HasHooks() && input.mode != vmtracer.ModeInternal && input.mode != vmtracer.ModeView,
+		Message:         msg,
+		TxHash:          txConfig.TxHash,
+		TxIndex:         uint64(txConfig.TxIndex),
+		Commit:          commit,
 	}
 	for _, factory := range k.globalTracerFactories {
 		if factory == nil {

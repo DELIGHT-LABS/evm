@@ -87,6 +87,9 @@ func (k *Keeper) executeTxCandidate(parentCtx sdk.Context, input txCandidateInpu
 		evmCtx = buildTraceCtx(candidateCtx, input.msg.GasLimit)
 	}
 
+	// Bind the request-local map before tracing and StateDB capture the context.
+	// executeMessage applies overrides in place before OnTxStart.
+	evmCtx = k.prepareOverrideContext(evmCtx, input.overrides)
 	evmCtx, tracingHooks := k.prepareTracing(evmCtx, input, !input.isSimulation())
 	stateDB := statedb.New(evmCtx, k, input.txConfig)
 	var traceSnapshot int
@@ -177,6 +180,14 @@ func (k *Keeper) executeTxCandidate(parentCtx sdk.Context, input txCandidateInpu
 func (k *Keeper) runCandidateHooks(activeCtx sdk.Context, input txCandidateInput, result *txCandidateResult) error {
 	response, receipt := result.response, result.receipt
 	evmSucceeded := !response.Failed()
+	if !evmSucceeded && input.isSimulation() && input.overrides != nil {
+		// Rebuild the override baseline without the discarded execution's writes.
+		var err error
+		activeCtx, err = k.withSimulationBaseline(activeCtx, input)
+		if err != nil {
+			return err
+		}
+	}
 	hookLimit := input.msg.GasLimit - result.rawEVMGas
 	hookGas, hookOutOfGas, hookErr := executePostTxHooks(activeCtx, hookLimit, func(hookCtx sdk.Context) error {
 		if input.isSimulation() {

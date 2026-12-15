@@ -571,7 +571,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	if err != nil {
 		return nil, err
 	}
-	if hasHooks {
+	if hasHooks || (fromType == types.RPC && k.simulationPreValidator != nil) {
 		failed, _, err := executable(hi)
 		if err != nil {
 			return nil, err
@@ -596,6 +596,30 @@ func (k *Keeper) prepareSimulation(parent sdk.Context, input *txCandidateInput) 
 			return sdk.Context{}, err
 		}
 	}
+	if k.simulationPreValidator != nil {
+		// Discard validator writes. Bind the override journal for internal
+		// views, including full storage replacements which mask old slots.
+		check, _ := ctx.CacheContext()
+		if input.overrides != nil {
+			check, err = k.withSimulationBaseline(check, *input)
+			if err != nil {
+				return sdk.Context{}, err
+			}
+		}
+		input.preGas, err = k.simulationPreValidator(check, msg)
+		if err != nil {
+			return sdk.Context{}, err
+		}
+		if input.preGas != 0 {
+			intrinsic, err := k.GetEthIntrinsicGas(ctx, msg, types.GetEthChainConfig(), msg.To == nil)
+			if err != nil {
+				return sdk.Context{}, err
+			}
+			if !hasUpfrontGasBudget(msg.GasLimit, intrinsic, input.preGas) {
+				return sdk.Context{}, types.NewEstimateGasBudgetError(core.ErrIntrinsicGas)
+			}
+		}
+	}
 	cost := new(big.Int).Mul(new(big.Int).SetUint64(msg.GasLimit), msg.GasFeeCap)
 	cost.Add(cost, msg.Value)
 	if cost.Sign() > 0 && k.SpendableCoin(ctx, msg.From).ToBig().Cmp(cost) < 0 {
@@ -613,6 +637,25 @@ func (k *Keeper) prepareSimulation(parent sdk.Context, input *txCandidateInput) 
 		return sdk.Context{}, err
 	}
 	return buildTraceCtx(ctx, msg.GasLimit), nil
+}
+
+// withSimulationBaseline gives validator and rollback views the request's
+// overrides without exposing writes from the discarded execution.
+func (k *Keeper) withSimulationBaseline(ctx sdk.Context, input txCandidateInput) (sdk.Context, error) {
+	db, ctx, err := k.simulationBaseline(ctx, input)
+	if err != nil {
+		return sdk.Context{}, err
+	}
+	return WithEVMViewState(statedb.WithStorageBaseline(ctx, db), db), nil
+}
+
+func (k *Keeper) simulationBaseline(ctx sdk.Context, input txCandidateInput) (*statedb.StateDB, sdk.Context, error) {
+	ctx = k.prepareOverrideContext(ctx, input.overrides)
+	db := statedb.New(ctx, k, input.txConfig)
+	if err := input.overrides.Apply(db, overriddenPrecompilesFromContext(ctx)); err != nil {
+		return nil, sdk.Context{}, fmt.Errorf("failed to apply state override: %w", err)
+	}
+	return db, ctx, nil
 }
 
 func (k *Keeper) prepareSenderOverrides(
@@ -647,9 +690,7 @@ func (k *Keeper) prepareSenderOverrides(
 	ctx, _ := parentCtx.CacheContext()
 	ctx = buildTraceCtx(ctx, gasLimit)
 	stateDB := statedb.New(ctx, k, txConfig)
-	blockTime := uint64(ctx.BlockTime().Unix()) // #nosec G115 -- int overflow is not a concern here
-	rules := types.GetEthChainConfig().Rules(big.NewInt(ctx.BlockHeight()), true, blockTime)
-	if _, err := k.applyStateOverrides(ctx, stateDB, rules, &senderOverrides); err != nil {
+	if err := senderOverrides.Apply(stateDB, nil); err != nil {
 		return sdk.Context{}, nil, fmt.Errorf("failed to apply state override: %w", err)
 	}
 	if err := stateDB.Commit(); err != nil {

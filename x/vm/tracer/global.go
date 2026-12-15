@@ -20,7 +20,8 @@ const (
 
 // ExecutionInfo identifies one top-level EVM execution.
 type ExecutionInfo struct {
-	Mode ExecutionMode
+	Mode            ExecutionMode
+	PreExecutionGas uint64
 	// PostTxHooks indicates candidate hook settlement, including simulations.
 	PostTxHooks bool
 	Message     core.Message
@@ -29,9 +30,10 @@ type ExecutionInfo struct {
 	Commit      bool
 }
 
-// GlobalFactory creates a tracer for one EVM execution. Applications can also
-// return a derived context to expose per-execution tracer state to their post-tx
-// hooks. A new tracer is created for every execution.
+// GlobalFactory creates a tracer for one EVM execution. Applications can return
+// a derived context to expose per-execution tracer state to their post-tx hooks.
+// In simulations, factories run before state overrides are fully applied.
+// Observe execution state in OnTxStart or later callbacks.
 type GlobalFactory func(ctx sdk.Context, execution ExecutionInfo) (sdk.Context, Tracer)
 
 // InstallGlobal installs a tracer that observes the whole EVM execution.
