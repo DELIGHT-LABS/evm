@@ -1,10 +1,8 @@
 package keeper
 
 import (
-	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/tracing"
 
-	"github.com/cosmos/evm/x/vm/statedb"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	"github.com/cosmos/evm/x/vm/types"
 
@@ -19,35 +17,26 @@ func (k *Keeper) SetGlobalTracerFactories(factories ...vmtracer.GlobalFactory) *
 	return k
 }
 
+// prepareTracing preserves an explicitly selected tracer (such as a
+// debug RPC tracer) while installing the application's global and session hooks.
 func (k Keeper) prepareTracing(
 	ctx sdk.Context,
-	msg core.Message,
-	txConfig statedb.TxConfig,
+	input txCandidateInput,
 	commit bool,
 ) (sdk.Context, *tracing.Hooks) {
-	var base *tracing.Hooks
-	if k.tracer != "" {
+	base, msg, txConfig := input.tracer, input.msg, input.txConfig
+	if base == nil && k.tracer != "" {
 		base = k.Tracer(ctx, msg, types.GetEthChainConfig())
 	}
-	return k.prepareTracingWithBase(ctx, msg, txConfig, commit, base)
-}
-
-// prepareTracingWithBase preserves an explicitly selected tracer (such as a
-// debug RPC tracer) while installing the application's global and session hooks.
-func (k Keeper) prepareTracingWithBase(
-	ctx sdk.Context,
-	msg core.Message,
-	txConfig statedb.TxConfig,
-	commit bool,
-	base *tracing.Hooks,
-) (sdk.Context, *tracing.Hooks) {
 	manager := vmtracer.New(base)
 	ctx = vmtracer.WithManager(ctx, manager)
 	execution := vmtracer.ExecutionInfo{
-		Message: msg,
-		TxHash:  txConfig.TxHash,
-		TxIndex: uint64(txConfig.TxIndex),
-		Commit:  commit,
+		Mode:        input.mode,
+		PostTxHooks: k.HasHooks() && input.mode != vmtracer.ModeInternal && input.mode != vmtracer.ModeView,
+		Message:     msg,
+		TxHash:      txConfig.TxHash,
+		TxIndex:     uint64(txConfig.TxIndex),
+		Commit:      commit,
 	}
 	for _, factory := range k.globalTracerFactories {
 		if factory == nil {

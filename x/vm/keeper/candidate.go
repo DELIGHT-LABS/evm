@@ -7,12 +7,14 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	rpctypes "github.com/cosmos/evm/rpc/types"
 	"github.com/cosmos/evm/x/vm/statedb"
+	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	"github.com/cosmos/evm/x/vm/types"
 
 	errorsmod "cosmossdk.io/errors"
@@ -21,91 +23,118 @@ import (
 )
 
 type txCandidateInput struct {
+	mode      vmtracer.ExecutionMode
+	preGas    uint64
 	msg       core.Message
-	txType    uint8
+	tx        *ethtypes.Transaction
 	cfg       *statedb.EVMConfig
 	txConfig  statedb.TxConfig
 	overrides *rpctypes.StateOverride
-	simulate  bool
+	tracer    *tracing.Hooks
+
+	// Internal gas estimates simulate execution without emulating RPC ante.
+	internalEstimate bool
 }
 
+func (input *txCandidateInput) isSimulation() bool {
+	return input.mode == vmtracer.ModeCall || input.mode == vmtracer.ModeTraceCall || input.mode == vmtracer.ModeEstimateGas
+}
+
+// txCandidateResult holds EVM execution results, extended with receipt and hook
+// data during transaction processing.
 type txCandidateResult struct {
-	response   *types.MsgEthereumTxResponse
+	messageResult
 	receipt    *ethtypes.Receipt
-	rawEVMGas  uint64
 	hookGas    uint64
-	chargedGas uint64
 	outOfGas   bool
 	hookFailed bool
+	traceState *statedb.StateDB
 }
 
 func (r *txCandidateResult) setChargedGas(gas uint64) {
-	r.chargedGas = gas
-	if r.response != nil {
-		r.response.GasUsed = gas
-	}
-	if r.receipt != nil {
-		r.receipt.GasUsed = gas
-	}
+	r.response.GasUsed = gas
+	r.receipt.GasUsed = gas
 }
 
-func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (*txCandidateResult, error) {
+// runTxCandidate owns RPC preparation and error classification. A nil result
+// means preparation failed before execution started.
+func (k *Keeper) runTxCandidate(ctx sdk.Context, input txCandidateInput) (*txCandidateResult, error) {
 	if input.cfg == nil {
 		return nil, fmt.Errorf("nil EVM config")
 	}
+	if !input.isSimulation() || input.internalEstimate {
+		return k.executeTxCandidate(ctx, input)
+	}
 
+	ctx, err := k.prepareSimulation(ctx, &input)
+	var result *txCandidateResult
+	if err == nil {
+		result, err = k.executeTxCandidate(ctx, input)
+	}
+	return result, types.MarkMixedExecutionError(err)
+}
+
+func (k *Keeper) executeTxCandidate(parentCtx sdk.Context, input txCandidateInput) (*txCandidateResult, error) {
 	// create a cache context to revert state. The cache context is only committed when both tx and hooks executed successfully.
 	// Didn't use `Snapshot` because the context stack has exponential complexity on certain operations,
 	// thus restricted to be used only inside `ApplyMessage`.
-	candidateCtx, commitCandidate := parentCtx.CacheContext()
-	var observed *txCandidateResult
-	defer func() {
-		if observed != nil && !input.simulate && (observed.hookFailed || observed.outOfGas) {
-			k.Logger(parentCtx).Error(
-				"tx post processing failed",
-				"tx_hash", input.txConfig.TxHash.Hex(),
-				"tx_type", input.txType,
-				"tx_index", input.txConfig.TxIndex,
-				"evm_raw_gas_used", observed.rawEVMGas,
-				"post_hook_gas_used", observed.hookGas,
-				"charged_gas_used", observed.chargedGas,
-				"gas_limit", input.msg.GasLimit,
-				"out_of_gas", observed.outOfGas,
-			)
-		}
-	}()
-	evmCtx := buildTraceCtx(candidateCtx, input.msg.GasLimit)
+	candidateCtx, commitCandidate := statedb.BranchContext(parentCtx)
+	hasHooks := k.HasHooks()
+	traced := input.tracer != nil
+	journalOnly := input.isSimulation() && !hasHooks
+	evmCtx := candidateCtx
+	if !journalOnly {
+		evmCtx = buildTraceCtx(candidateCtx, input.msg.GasLimit)
+	}
 
-	evmCtx, tracingHooks := k.prepareTracing(evmCtx, input.msg, input.txConfig, !input.simulate)
-	// pass true to commit the StateDB
+	evmCtx, tracingHooks := k.prepareTracing(evmCtx, input, !input.isSimulation())
 	stateDB := statedb.New(evmCtx, k, input.txConfig)
-	response, rawEVMGas, err := k.applyMessageWithConfig(
-		evmCtx,
-		stateDB,
-		input.msg,
-		tracingHooks,
-		true,
-		false,
-		input.cfg,
-		input.txConfig,
-		false,
-		input.overrides,
-	)
+	var traceSnapshot int
+	if journalOnly && traced {
+		onStart := tracingHooks.OnTxStart
+		tracingHooks.OnTxStart = func(env *tracing.VMContext, tx *ethtypes.Transaction, from common.Address) {
+			traceSnapshot = stateDB.Snapshot()
+			if onStart != nil {
+				onStart(env, tx, from)
+			}
+		}
+	}
+	input.tracer = tracingHooks
+	execution, err := k.executeMessage(evmCtx, stateDB, input, false, false, false)
+	result := &txCandidateResult{messageResult: execution}
 	if err != nil {
-		return nil, err
+		return result, err
+	}
+	response := result.response
+	if response == nil {
+		return result, fmt.Errorf("EVM execution returned no response")
+	}
+	if journalOnly && !traced {
+		return result, nil
+	}
+	receipt := newCandidateReceipt(parentCtx, input, response, types.LogsToEthereum(response.Logs))
+	result.receipt = receipt
+	if journalOnly {
+		if response.Failed() {
+			stateDB.RevertToSnapshot(traceSnapshot)
+		}
+		result.traceState = stateDB
+		return result, nil
 	}
 
-	result := &txCandidateResult{
-		response:  response,
-		rawEVMGas: rawEVMGas,
+	traceCtx := parentCtx
+	if input.isSimulation() && traced {
+		defer func() {
+			result.traceState = statedb.New(traceCtx, k, input.txConfig)
+		}()
 	}
-	observed = result
-	if response == nil {
-		return nil, fmt.Errorf("EVM execution returned no response")
+	evmSucceeded := !response.Failed()
+	if evmSucceeded {
+		if err := stateDB.Commit(); err != nil {
+			return result, errorsmod.Wrap(err, "failed to commit stateDB")
+		}
 	}
-	if result.rawEVMGas > input.msg.GasLimit {
-		result.outOfGas = true
-		result.setChargedGas(input.msg.GasLimit)
+	if !hasHooks && !evmSucceeded {
 		return result, nil
 	}
 
@@ -114,18 +143,43 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 		// If the tx failed we discard the old context and create a new one, so
 		// PostTxProcessing can persist data even if the tx fails. Preserve the
 		// execution context so post-tx hooks can still access tracer state.
-		candidateCtx, commitCandidate = parentCtx.CacheContext()
+		candidateCtx, commitCandidate = statedb.BranchContext(parentCtx)
 		activeCtx = buildTraceCtx(candidateCtx, input.msg.GasLimit).
 			WithContext(evmCtx.Context())
 	}
 
-	ethLogs := types.LogsToEthereum(response.Logs)
-	receipt := newCandidateReceipt(parentCtx, input, response, ethLogs)
-	result.receipt = receipt
+	if hasHooks {
+		if err := k.runCandidateHooks(activeCtx, input, result); err != nil || result.outOfGas {
+			return result, err
+		}
+	}
+	if response.Failed() {
+		result.markReceiptFailed()
+	} else {
+		if hasHooks {
+			receipt.Status = ethtypes.ReceiptStatusSuccessful
+			receipt.Bloom = ethtypes.CreateBloom(receipt)
+			response.Logs = types.NewLogsFromEth(receipt.Logs)
+		}
+		if len(receipt.Logs) > 0 {
+			k.SetTxBloom(activeCtx, new(big.Int).SetBytes(receipt.Bloom.Bytes()))
+		}
+	}
+	if !result.hookFailed {
+		traceCtx = activeCtx
+		if !input.isSimulation() {
+			commitCandidate()
+		}
+	}
+	return result, nil
+}
 
+func (k *Keeper) runCandidateHooks(activeCtx sdk.Context, input txCandidateInput, result *txCandidateResult) error {
+	response, receipt := result.response, result.receipt
+	evmSucceeded := !response.Failed()
 	hookLimit := input.msg.GasLimit - result.rawEVMGas
 	hookGas, hookOutOfGas, hookErr := executePostTxHooks(activeCtx, hookLimit, func(hookCtx sdk.Context) error {
-		if input.simulate {
+		if input.isSimulation() {
 			return k.estimatePostTxProcessing(hookCtx, input.msg.From, input.msg, receipt)
 		}
 		return k.PostTxProcessing(hookCtx, input.msg.From, input.msg, receipt)
@@ -134,13 +188,13 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 
 	switch {
 	case hookOutOfGas:
-		result.outOfGas = true
-		result.setChargedGas(input.msg.GasLimit)
-		markHookFailure(response, receipt, vm.ErrOutOfGas.Error(), nil)
-		return result, nil
+		result.exhaustHookGas(input.msg.GasLimit)
+		return nil
 	case hookErr != nil:
 		result.hookFailed = true
-		markHookError(response, receipt, hookErr)
+		if !result.applyDomainRejection(hookErr, evmSucceeded) {
+			return errorsmod.Wrap(hookErr, "EVM execution rejected")
+		}
 	}
 
 	chargedGas, err := calculateChargedGas(
@@ -151,31 +205,14 @@ func (k *Keeper) runTxCandidate(parentCtx sdk.Context, input txCandidateInput) (
 	)
 	if err != nil {
 		if errors.Is(err, types.ErrGasOverflow) {
-			return nil, err
+			return err
 		}
-		result.outOfGas = true
-		result.setChargedGas(input.msg.GasLimit)
-		markHookFailure(response, receipt, vm.ErrOutOfGas.Error(), nil)
-		return result, nil
+		result.exhaustHookGas(input.msg.GasLimit)
+		return nil
 	}
 	result.setChargedGas(chargedGas)
 
-	// Since the post-processing can alter the log, we need to update the result
-	if response.Failed() {
-		markHookFailure(response, receipt, response.VmError, response.Ret)
-	} else {
-		receipt.Status = ethtypes.ReceiptStatusSuccessful
-		receipt.Bloom = ethtypes.CreateBloom(receipt)
-		response.Logs = types.NewLogsFromEth(receipt.Logs)
-		if len(receipt.Logs) > 0 {
-			k.SetTxBloom(activeCtx, new(big.Int).SetBytes(receipt.Bloom.Bytes()))
-		}
-	}
-
-	if !input.simulate && !result.hookFailed {
-		commitCandidate()
-	}
-	return result, nil
+	return nil
 }
 
 func newCandidateReceipt(parentCtx sdk.Context, input txCandidateInput, response *types.MsgEthereumTxResponse, logs []*ethtypes.Log) *ethtypes.Receipt {
@@ -189,7 +226,7 @@ func newCandidateReceipt(parentCtx sdk.Context, input txCandidateInput, response
 		status = ethtypes.ReceiptStatusFailed
 	}
 	receipt := &ethtypes.Receipt{
-		Type:              input.txType,
+		Type:              input.tx.Type(),
 		PostState:         nil,
 		CumulativeGasUsed: calculateCumulativeGasFromEthResponse(parentCtx.GasMeter(), response),
 		Logs:              logs,
@@ -205,41 +242,32 @@ func newCandidateReceipt(parentCtx sdk.Context, input txCandidateInput, response
 	return receipt
 }
 
-func markHookError(response *types.MsgEthereumTxResponse, receipt *ethtypes.Receipt, hookErr error) {
-	// If hooks returns an error, revert the whole tx.
-	// If the error carries revert data (ABI-encoded custom error),
-	// propagate it so clients can decode the reason.
-	var revertData interface{ RevertData() []byte }
-	if errors.As(hookErr, &revertData) {
-		markHookFailure(response, receipt, vm.ErrExecutionReverted.Error(), revertData.RevertData())
-		return
-	}
-	markHookFailure(response, receipt, errorsmod.Wrap(hookErr, "failed to execute post transaction processing").Error(), nil)
+func (r *txCandidateResult) exhaustHookGas(limit uint64) {
+	r.outOfGas = true
+	r.setChargedGas(limit)
+	r.response.VmError = vm.ErrOutOfGas.Error()
+	r.response.Ret = nil
+	r.markReceiptFailed()
 }
 
-func markHookFailure(response *types.MsgEthereumTxResponse, receipt *ethtypes.Receipt, vmError string, revertData []byte) {
-	// If the tx failed in post processing hooks, we should clear all log-related data
-	// to match EVM behavior where transaction reverts clear all effects including logs
-	response.VmError = vmError
-	response.Ret = revertData
-	response.Logs = nil
-	receipt.Status = ethtypes.ReceiptStatusFailed
-	receipt.Logs = nil
-	receipt.Bloom = ethtypes.Bloom{} // Clear bloom filter
+func (r *txCandidateResult) markReceiptFailed() {
+	r.response.Logs = nil
+	r.receipt.Status = ethtypes.ReceiptStatusFailed
+	r.receipt.Logs = nil
+	r.receipt.Bloom = ethtypes.Bloom{}
 }
 
 func (k *Keeper) finalizeTransactionGas(ctx sdk.Context, msg core.Message, result *txCandidateResult) error {
 	if result == nil || result.response == nil || result.receipt == nil {
 		return fmt.Errorf("cannot finalize empty transaction candidate")
 	}
-	chargedGas := result.chargedGas
+	chargedGas := result.response.GasUsed
 	previous := k.GetTransientGasUsed(ctx)
 	if previous > ^uint64(0)-chargedGas {
 		return errorsmod.Wrap(types.ErrGasOverflow, "transient gas used")
 	}
 	cumulative := previous + chargedGas
 
-	result.setChargedGas(chargedGas)
 	result.receipt.CumulativeGasUsed = cumulative
 
 	// refund gas to match the Ethereum gas consumption instead of the default SDK one.

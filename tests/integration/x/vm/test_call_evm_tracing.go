@@ -893,8 +893,8 @@ func (s *KeeperTestSuite) TestCallEVMChargesGasOnPolicyRejection() {
 				sender := s.Keyring.GetAddr(0)
 				recipient := common.HexToAddress("0x000000000000000000000000000000000000eeef")
 				db := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
-				// Write 1 to storage slot 0, then STOP.
-				db.SetCode(recipient, common.FromHex("0x600160005500"), tracing.CodeChangeUnspecified)
+				// Write slot 0, emit LOG0 and return one byte.
+				db.SetCode(recipient, common.FromHex("0x600160005560006000a060016000f3"), tracing.CodeChangeUnspecified)
 				s.Require().NoError(db.Commit())
 				rejection := errors.New("final policy rejected")
 				var executionGas uint64
@@ -929,9 +929,12 @@ func (s *KeeperTestSuite) TestCallEVMChargesGasOnPolicyRejection() {
 					s.Require().Equal(acceptedGas, executionGas)
 					s.Require().ErrorIs(err, rejection)
 					s.Require().Empty(response.Logs)
+					s.Require().Empty(response.Ret)
 				} else {
 					acceptedGas = executionGas
 					s.Require().NoError(err)
+					s.Require().Len(response.Logs, 1)
+					s.Require().Equal([]byte{0}, response.Ret)
 				}
 				expected := common.Hash{}
 				if !view && !reject {
