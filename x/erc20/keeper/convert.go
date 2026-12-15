@@ -131,6 +131,9 @@ func (k Keeper) ConvertERC20IntoCoinsForNativeToken(ctx sdk.Context, stateDB *st
 	}
 
 	defer func() {
+		if ctx.IsReplay() {
+			return
+		}
 		telemetry.IncrCounterWithLabels(
 			[]string{"tx", "msg", "convert", "erc20", "total"},
 			1,

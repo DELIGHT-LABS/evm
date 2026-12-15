@@ -27,6 +27,7 @@ import (
 	servertypes "github.com/cosmos/evm/server/types"
 	"github.com/cosmos/evm/testutil/constants"
 	utiltx "github.com/cosmos/evm/testutil/tx"
+	vmkeeper "github.com/cosmos/evm/x/vm/keeper"
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 
 	"github.com/cosmos/cosmos-sdk/client"
@@ -35,6 +36,18 @@ import (
 	"github.com/cosmos/cosmos-sdk/server"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
+
+type unexpectedReplayApp struct{ t *testing.T }
+
+func (app unexpectedReplayApp) GetEVMKeeper() *vmkeeper.Keeper {
+	app.t.Fatal("unexpected EVM keeper access")
+	return nil
+}
+
+func (app unexpectedReplayApp) ReplayBlockPrefix(context.Context, *abcitypes.RequestFinalizeBlock, int, func(context.Context) context.Context) ([]*abcitypes.ExecTxResult, error) {
+	app.t.Fatal("unexpected historical replay")
+	return nil, nil
+}
 
 func setupMockBackend(t *testing.T) *Backend {
 	t.Helper()
@@ -68,7 +81,7 @@ func setupMockBackend(t *testing.T) *Backend {
 
 	idxer := indexer.NewKVIndexer(dbm.NewMemDB(), ctx.Logger, clientCtx)
 
-	backend := NewBackend(ctx, clientCtx, idxer, nil, WithLogger(ctx.Logger))
+	backend := NewBackend(ctx, clientCtx, idxer, nil, unexpectedReplayApp{t}, WithLogger(ctx.Logger))
 	backend.Cfg.JSONRPC.GasCap = 25000000
 	backend.Cfg.JSONRPC.EVMTimeout = 0
 	backend.Cfg.JSONRPC.AllowInsecureUnlock = true

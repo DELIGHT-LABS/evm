@@ -138,7 +138,7 @@ func startInProcess(cfg Config, val *Validator) error {
 			val.errGroup,
 			val.AppConfig,
 			nil,
-			app.(server.AppWithPendingTxStream),
+			app.(server.JSONRPCApp),
 			nil,
 		)
 		if err != nil {

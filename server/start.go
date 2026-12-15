@@ -590,9 +590,9 @@ func startInProcess(svrCtx *server.Context, clientCtx client.Context, opts Start
 	startAPIServer(ctx, svrCtx, clientCtx, g, config.Config, app, grpcSrv, metrics, config.EVM.GethMetricsAddress)
 
 	if config.JSONRPC.Enable {
-		txApp, ok := app.(AppWithPendingTxStream)
+		txApp, ok := app.(JSONRPCApp)
 		if !ok {
-			return fmt.Errorf("json-rpc server requires AppWithPendingTxStream")
+			return fmt.Errorf("json-rpc server requires an app with a pending transaction stream and historical delivery replay")
 		}
 
 		appMempool := evmApp.GetMempool()

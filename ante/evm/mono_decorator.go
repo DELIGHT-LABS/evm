@@ -173,6 +173,7 @@ func (md MonoDecorator) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, ne
 
 	from := ethMsg.GetFrom()
 	fromAddr := common.BytesToAddress(from)
+	ctx = evmkeeper.ObserveDeliveryAnte(ctx, ethMsg, decUtils.BaseFee)
 
 	// 6. account balance verification
 	// We get the account with the balance from the EVM keeper because it is

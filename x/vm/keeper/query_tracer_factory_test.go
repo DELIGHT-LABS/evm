@@ -19,6 +19,16 @@ import (
 	sdktestutil "github.com/cosmos/cosmos-sdk/testutil"
 )
 
+func TestNativeConfigValidationSkipsJSInMux(t *testing.T) {
+	require.NoError(t, types.SetChainConfig(nil))
+	t.Cleanup(types.NewEVMConfigurator().ResetTestConfig)
+	// geth treats unregistered names as JS source.
+	require.NoError(t, ValidateNativeTracerConfig("invalid JS", nil))
+	require.NoError(t, ValidateNativeTracerConfig("muxTracer", json.RawMessage(`{
+		"callTracer": {}, "muxTracer": {"invalid JS": {}}
+	}`)))
+}
+
 func TestQueryTraceRejectsNonpositiveTimeoutBeforeTracerConfig(t *testing.T) {
 	ctx := sdktestutil.DefaultContext(storetypes.NewKVStoreKey("evm"), storetypes.NewTransientStoreKey("transient"))
 	k := &Keeper{}
