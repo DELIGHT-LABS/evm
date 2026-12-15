@@ -241,6 +241,21 @@ func TestObserverCoverageFailureRejectsExecution(t *testing.T) {
 	require.Len(t, collector.Observations(), 1)
 }
 
+func TestCoverageFailurePreservesObserverRejection(t *testing.T) {
+	m, collector := rawManager(t, 1)
+	denial := errors.New("policy denied")
+	stop, err := collector.Observe(func(vmtracer.Observation) error { return denial })
+	require.NoError(t, err)
+	m.Hooks().OnLog(&ethtypes.Log{})
+	require.Same(t, denial, collector.Error())
+	require.Same(t, denial, m.ExecutionError())
+	m.Hooks().OnLog(&ethtypes.Log{})
+	stop()
+	err = m.ExecutionError()
+	require.ErrorIs(t, err, denial)
+	require.ErrorContains(t, err, "raw observation budget exceeded")
+}
+
 func TestObserveRejectsIncompleteJournal(t *testing.T) {
 	m, collector := rawManager(t, 1)
 	m.Hooks().OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 100, nil)

@@ -35,6 +35,7 @@ type txTraceCollector struct {
 	code              func(common.Address) []byte
 	err               error
 	executionErr      error
+	coverageFailed    bool
 }
 
 type observationCall struct {
@@ -102,6 +103,14 @@ func (c *txTraceCollector) Error() error {
 		return nil
 	}
 
+	// A single cause must keep its ABI and gas classification. Only join
+	// independent failures, not a collection error reported back by Observe.
+	if c.err == nil || errors.Is(c.executionErr, c.err) {
+		return c.executionErr
+	}
+	if c.executionErr == nil {
+		return c.err
+	}
 	return errors.Join(c.err, c.executionErr)
 }
 
@@ -120,6 +129,9 @@ func (c *txTraceCollector) ExecutionError() error {
 		return nil
 	}
 
+	if c.coverageFailed {
+		return c.Error()
+	}
 	return c.executionErr
 }
 
@@ -131,7 +143,7 @@ func (c *txTraceCollector) collectionError(err error) {
 		c.err = err
 	}
 	if len(c.subscribers) > 0 {
-		c.LatchError(c.err)
+		c.coverageFailed = true
 	}
 }
 
@@ -202,7 +214,7 @@ func (c *txTraceCollector) Observe(fn vmtracer.Observer) (func(), error) {
 	}
 
 	if c.err != nil {
-		c.LatchError(c.err)
+		c.coverageFailed = true
 		return nil, c.err
 	}
 
