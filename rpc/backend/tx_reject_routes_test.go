@@ -210,6 +210,29 @@ func TestTxRejectSimulationRoutes(t *testing.T) {
 				require.Equal(t, hexutil.Encode(definition.ID[:4]), response.Error.Data)
 			})
 
+			t.Run("empty execution revert", func(t *testing.T) {
+				backend, queryClient := setupTxRejectSimulationBackend(t)
+				route.configure(queryClient,
+					&evmtypes.MsgEthereumTxResponse{VmError: vm.ErrExecutionReverted.Error()},
+					&evmtypes.EstimateGasResponse{VmError: vm.ErrExecutionReverted.Error()}, nil)
+
+				response := callSimulationRPC(t, backend, route.method)
+				require.Equal(t, &simulationRPCError{Code: 3, Message: "execution reverted", Data: "0x"}, response.Error)
+			})
+
+			t.Run("out of gas", func(t *testing.T) {
+				backend, queryClient := setupTxRejectSimulationBackend(t)
+				if route.method == "eth_call" {
+					route.configure(queryClient, &evmtypes.MsgEthereumTxResponse{VmError: vm.ErrOutOfGas.Error()}, nil, nil)
+				} else {
+					route.configure(queryClient, nil, nil, errors.New("gas required exceeds allowance (21000)"))
+				}
+				response := callSimulationRPC(t, backend, route.method)
+				require.NotNil(t, response.Error)
+				require.NotEqual(t, 3, response.Error.Code)
+				require.Nil(t, response.Error.Data)
+			})
+
 			t.Run("existing execution revert", func(t *testing.T) {
 				backend, queryClient := setupTxRejectSimulationBackend(t)
 				data := []byte{0xde, 0xad, 0xbe, 0xef}

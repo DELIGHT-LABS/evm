@@ -78,6 +78,9 @@ func ResolveTxRejectError(original error, translators ...func(error) (bool, erro
 	if _, ok := original.(*TxRejectError); ok {
 		return original
 	}
+	if evmtypes.IsMixedExecutionError(original) {
+		return original
+	}
 	var dataError rpc.DataError
 	var carrier evmtypes.RevertDataCarrier
 	hasCarrier := errors.As(original, &carrier)
@@ -86,7 +89,10 @@ func ResolveTxRejectError(original error, translators ...func(error) (bool, erro
 		if hasCarrier {
 			data = carrier.RevertData()
 		}
-		return NewTxRejectError(original, data)
+		rejection := NewTxRejectError(original, data)
+		// ABI inherited from a joined child must not replace that child's RPC data.
+		rejection.inheritedData, _ = carrier.(rpc.DataError)
+		return rejection
 	}
 	// Transport/context failures are not transaction admission decisions.
 	var timeout net.Error
