@@ -180,3 +180,116 @@ func (e *RevertError) RevertData() []byte {
 	}
 	return common.CopyBytes(e.revertBytes)
 }
+
+// MultiErrorUnwrapper exposes multiple underlying errors.
+type MultiErrorUnwrapper interface {
+	error
+	Unwrap() []error
+}
+
+// RevertDataCarrier is an error that carries ABI-encoded revert data.
+type RevertDataCarrier interface {
+	error
+	RevertData() []byte
+}
+
+// RevertWithData owns revert bytes and returns a copy from RevertData.
+type RevertWithData struct {
+	data []byte
+}
+
+func (e *RevertWithData) Error() string {
+	return "execution reverted"
+}
+
+func (e *RevertWithData) RevertData() []byte {
+	return common.CopyBytes(e.data)
+}
+
+// NewRevertData creates a RevertDataCarrier holding a copy of the non-empty bytes.
+// If data is empty, it returns nil.
+func NewRevertData(data []byte) RevertDataCarrier {
+	if len(data) == 0 {
+		return nil
+	}
+	return &RevertWithData{data: common.CopyBytes(data)}
+}
+
+type mixedExecutionError struct{ error }
+
+func (e *mixedExecutionError) Unwrap() error { return e.error }
+
+// classifyExecutionError follows only single-error wrappers. The outermost
+// carrier owns the ABI, even on a join. An empty carrier masks deeper data
+// but must not hide an independent failure further down the chain.
+func classifyExecutionError(err error) (revertData []byte, needsMixedMarker bool) {
+	seenCarrier := false
+	for ; err != nil; err = errors.Unwrap(err) {
+		if carrier, ok := err.(RevertDataCarrier); ok && !seenCarrier {
+			if data := carrier.RevertData(); len(data) != 0 {
+				return data, false
+			}
+			seenCarrier = true
+		}
+		switch err.(type) {
+		case *mixedExecutionError:
+			return nil, false
+		case MultiErrorUnwrapper:
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// DomainRevertData returns a copy of the execution's own non-empty revert data.
+func DomainRevertData(err error) ([]byte, bool) {
+	data, _ := classifyExecutionError(err)
+	return common.CopyBytes(data), len(data) != 0
+}
+
+// MarkMixedExecutionError prevents RPC from treating one branch of an execution
+// failure as the entire rejection. Ante may join equivalent SDK and Geth errors
+// and therefore does not apply this marker.
+func MarkMixedExecutionError(err error) error {
+	if _, needsMarker := classifyExecutionError(err); needsMarker {
+		return &mixedExecutionError{err}
+	}
+	return err
+}
+
+// IsMixedExecutionError reports whether execution marked a failure as mixed.
+func IsMixedExecutionError(err error) bool {
+	var mixed *mixedExecutionError
+	return errors.As(err, &mixed)
+}
+
+type estimateGasBudgetError struct{ cause error }
+
+func (e *estimateGasBudgetError) Error() string { return e.cause.Error() }
+func (e *estimateGasBudgetError) Unwrap() error { return e.cause }
+func (e *estimateGasBudgetError) Cause() error  { return e.cause }
+
+// NewEstimateGasBudgetError marks a gas shortfall that rules out the current
+// estimate candidate without ruling out higher candidates. The marker does not
+// identify which gas limit caused the shortfall. It returns nil for a nil cause.
+func NewEstimateGasBudgetError(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return &estimateGasBudgetError{cause: cause}
+}
+
+// IsEstimateGasBudgetError recognizes a marked cause through single-error
+// wrappers. A join anywhere in the chain may carry an independent failure.
+func IsEstimateGasBudgetError(err error) bool {
+	marked := false
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err.(type) {
+		case MultiErrorUnwrapper, RevertDataCarrier:
+			return false
+		case *estimateGasBudgetError:
+			marked = true
+		}
+	}
+	return marked
+}
