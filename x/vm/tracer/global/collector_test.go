@@ -2,6 +2,7 @@ package global
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"math/big"
 	"testing"
 
@@ -104,7 +105,16 @@ func TestLogsRemainUninterpreted(t *testing.T) {
 	require.Empty(t, nativeRecords(facts))
 	for i, log := range logs {
 		require.Equal(t, vmtracer.Log, facts[i+1].Kind)
-		require.Equal(t, log, facts[i+1].Log)
+		require.Equal(t, log.Address, facts[i+1].Log.Address)
+		require.Equal(t, log.Topics, facts[i+1].Log.Topics)
+		if len(log.Topics) == 3 && log.Topics[0] == erc20TransferTopic && len(log.Data) == 32 {
+			require.Equal(t, log.Data, facts[i+1].Log.Data)
+			require.False(t, facts[i+1].HasLogDataDigest)
+		} else {
+			require.Nil(t, facts[i+1].Log.Data)
+			require.True(t, facts[i+1].HasLogDataDigest)
+			require.Equal(t, sha256.Sum256(log.Data), facts[i+1].LogDataDigest)
+		}
 	}
 	require.NoError(t, c.Error())
 	assertMarooTraceStructure(t, facts)
@@ -302,6 +312,100 @@ func assertMarooTraceStructure(t *testing.T, events []vmtracer.Observation) {
 		}
 	}
 	require.Empty(t, stack)
+}
+
+func TestCompactCollectorBoundsPayloads(t *testing.T) {
+	entryPoint := common.HexToAddress("0xee")
+	sender := common.HexToAddress("0xaa")
+	target := common.HexToAddress("0xbb")
+	token := common.HexToAddress("0xcc")
+
+	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{
+		FullInputPredicate: func(depth int, caller, _ common.Address, opcode byte, _ []byte) bool {
+			return depth == 1 && caller == entryPoint && opcode == byte(vm.CALL)
+		},
+		InputDigestPredicate: func(depth int, caller, _ common.Address, _ byte) bool {
+			return depth == 3 && caller == entryPoint
+		},
+	})
+	require.NoError(t, err)
+	c.SetCodeReader(func(common.Address) []byte { return nil })
+
+	largePayload := bytes.Repeat([]byte{0x42}, 1<<20) // 1 MiB
+	largeOutput := bytes.Repeat([]byte{0x99}, 1<<20)  // 1 MiB
+
+	// depth 0: ordinary call with 1 MiB input -> truncated to 4B; 1 MiB output -> nil
+	genericInput := append([]byte{0x12, 0x34, 0x56, 0x78}, largePayload...)
+	c.Hooks().OnEnter(0, byte(vm.CALL), sender, entryPoint, genericInput, 1_000_000, nil)
+
+	// depth 1: FullInputPredicate matches -> full input preserved (<= 1 MiB)
+	innerInput := append([]byte{0xde, 0xad, 0xbe, 0xef}, bytes.Repeat([]byte{0x11}, 512)...)
+	c.Hooks().OnEnter(1, byte(vm.CALL), entryPoint, entryPoint, innerInput, 900_000, nil)
+
+	// depth 2: ERC-20 transferFrom with 1 MiB input -> truncated to 100B
+	erc20Input := append([]byte{0x23, 0xb8, 0x72, 0xdd}, largePayload...)
+	c.Hooks().OnEnter(2, byte(vm.CALL), entryPoint, token, erc20Input, 800_000, nil)
+
+	// Logs: 1 MiB generic log -> Data=nil + SHA-256 digest; 3-topic ERC-20 Transfer -> 32B preserved
+	genericLog := &ethtypes.Log{
+		Address: target,
+		Topics:  []common.Hash{common.HexToHash("0x1234")},
+		Data:    largePayload,
+	}
+	c.Hooks().OnLog(genericLog)
+	erc20Log := transferLog(token, sender, target, 42)
+	c.Hooks().OnLog(erc20Log)
+
+	// depth 3: InputDigestPredicate matches -> 4B Input + SHA-256 of full input
+	execCalldata := append([]byte{0xaa, 0xbb, 0xcc, 0xdd}, bytes.Repeat([]byte{0x77}, 300)...)
+	c.Hooks().OnEnter(3, byte(vm.CALL), entryPoint, sender, execCalldata, 500_000, nil)
+	c.Hooks().OnExit(3, largeOutput, 100, vm.ErrExecutionReverted, true) // reverted depth > 1 releases Input
+
+	c.Hooks().OnExit(2, largeOutput, 200, nil, false)
+	c.Hooks().OnExit(1, largeOutput, 300, nil, false)
+	c.Hooks().OnExit(0, largeOutput, 400, nil, false)
+
+	facts := c.Observations()
+	require.NoError(t, c.Error())
+
+	// 0: depth 0 CallEnter -> 4B
+	require.Equal(t, vmtracer.CallEnter, facts[0].Kind)
+	require.Equal(t, genericInput[:DefaultInputPrefixBytes], facts[0].Input)
+	require.False(t, facts[0].HasInputDigest)
+
+	// 1: depth 1 CallEnter -> full input via FullInputPredicate
+	require.Equal(t, vmtracer.CallEnter, facts[1].Kind)
+	require.Equal(t, innerInput, facts[1].Input)
+
+	// 2: depth 2 ERC-20 CallEnter -> 100B, 3: ERC20Call -> 100B
+	require.Equal(t, vmtracer.CallEnter, facts[2].Kind)
+	require.Equal(t, erc20Input[:ERC20InputPrefixBytes], facts[2].Input)
+	require.Equal(t, vmtracer.ERC20Call, facts[3].Kind)
+	require.Equal(t, erc20Input[:ERC20InputPrefixBytes], facts[3].Input)
+
+	// 4: generic 1 MiB log -> Data nil + SHA-256 digest
+	require.Equal(t, vmtracer.Log, facts[4].Kind)
+	require.Nil(t, facts[4].Log.Data)
+	require.True(t, facts[4].HasLogDataDigest)
+	require.Equal(t, sha256.Sum256(largePayload), facts[4].LogDataDigest)
+
+	// 5: ERC-20 Transfer 32B log -> preserved
+	require.Equal(t, vmtracer.Log, facts[5].Kind)
+	require.Equal(t, erc20Log.Data, facts[5].Log.Data)
+	require.False(t, facts[5].HasLogDataDigest)
+
+	// 6: depth 3 CallEnter -> reverted so Input released to nil, but InputDigest preserved
+	require.Equal(t, vmtracer.CallEnter, facts[6].Kind)
+	require.Nil(t, facts[6].Input)
+	require.True(t, facts[6].HasInputDigest)
+	require.Equal(t, sha256.Sum256(execCalldata), facts[6].InputDigest)
+
+	// All CallExit observations drop Output
+	for _, f := range facts {
+		if f.Kind == vmtracer.CallExit {
+			require.Nil(t, f.Output)
+		}
+	}
 }
 
 func TestStreamOnlyCollectorDeliversEventsWithoutRetainingJournal(t *testing.T) {
