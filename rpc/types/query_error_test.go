@@ -70,6 +70,27 @@ func TestQueryErrorPreservesCosmosKey(t *testing.T) {
 	}
 }
 
+func TestMixedExecutionErrorSkipsRejectionMapping(t *testing.T) {
+	denied := NewTxRejectError(errors.New("denied"), []byte{0xde, 0xad})
+	storage := errors.New("storage unavailable")
+	joined := errors.Join(denied, storage)
+	failure := evmtypes.MarkMixedExecutionError(fmt.Errorf("observer: %w", joined))
+	require.ErrorIs(t, failure, denied)
+	require.ErrorIs(t, failure, storage)
+	require.Same(t, failure, ResolveTxRejectError(failure))
+	for _, server := range []context.Context{WithQueryErrorCapture(context.Background()), queryGRPCContext()} {
+		err := QueryErrorWithStatus(server, codes.Internal, failure)
+		require.Empty(t, status.Convert(err).Details())
+		decoded := FromQueryError(server, roundTripQueryStatus(t, err))
+		require.ErrorContains(t, decoded, joined.Error())
+		require.Same(t, decoded, ResolveTxRejectError(decoded))
+	}
+	// An explicit rejection on the outer error owns its ABI.
+	explicit := NewTxRejectError(joined, []byte{0xca, 0xfe})
+	require.Same(t, explicit, ResolveTxRejectError(evmtypes.MarkMixedExecutionError(explicit)))
+	require.Equal(t, "0xcafe", explicit.ErrorData())
+}
+
 func TestLocalQueryErrorCapture(t *testing.T) {
 	ctx := WithQueryErrorCapture(context.Background())
 	source := errorsmod.Wrap(sdkerrors.ErrUnauthorized, "ante rejected transaction")
@@ -132,7 +153,7 @@ func TestLocalQueryErrorCaptureIgnoresNilResultAndIsRequestScoped(t *testing.T) 
 func TestLocalQueryErrorCaptureOwnsRevertData(t *testing.T) {
 	ctx := WithQueryErrorCapture(context.Background())
 	source := common.NewRevertWithSolidityError(common.SharedErrorABI, common.SolidityErrSDKInsufficientFunds)
-	var carrier common.RevertDataCarrier
+	var carrier evmtypes.RevertDataCarrier
 	require.ErrorAs(t, source, &carrier)
 	want := append([]byte(nil), carrier.RevertData()...)
 	require.Same(t, source, QueryError(ctx, source))

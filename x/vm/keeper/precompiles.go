@@ -103,9 +103,15 @@ func (k *Keeper) GetPrecompileRecipientCallHook(ctx sdktypes.Context) types.Call
 		if err != nil || !found {
 			return err
 		}
-		addressMap := make(map[common.Address]vm.PrecompiledContract)
-		addressMap[recipient] = precompile
-		evm.WithPrecompiles(addressMap)
+		// WithPrecompiles replaces the entire set. Preserve moved addresses
+		// without mutating the override map shared with nested views.
+		active := evm.ActivePrecompiles()
+		precompiles := make(vm.PrecompiledContracts, len(active)+1)
+		for _, addr := range active {
+			precompiles[addr], _ = evm.Precompile(addr)
+		}
+		precompiles[recipient] = precompile
+		evm.WithPrecompiles(precompiles)
 		evm.StateDB.AddAddressToAccessList(recipient)
 		return nil
 	}

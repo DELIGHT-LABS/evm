@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/holiman/uint256"
 
+	"github.com/cosmos/evm/x/vm/store/overrides"
 	"github.com/cosmos/evm/x/vm/store/snapshotmulti"
 	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
 	"github.com/cosmos/evm/x/vm/types"
@@ -318,7 +319,7 @@ func (s *StateDB) cache() error {
 	// Create and set snapshot store to stateDB
 	snapshotStore := snapshotmulti.NewStore(cms, storeKeys)
 	s.snapshotter = snapshotStore
-	s.cacheCtx = s.cacheCtx.WithMultiStore(snapshotStore)
+	s.cacheCtx = withCacheStore(s.cacheCtx, snapshotStore)
 	s.writeCache = func() {
 		eventsToEmit := s.cacheCtx.EventManager().Events()
 		s.ctx.EventManager().EmitEvents(eventsToEmit)
@@ -869,6 +870,9 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 			if err := s.keeper.DeleteAccount(ctx, obj.Address()); err != nil {
 				return errorsmod.Wrapf(err, "failed to delete account %s", obj.Address())
 			}
+			if config := storageOverridesFromContext(ctx); config != nil {
+				overrides.RecordDeletion(ctx, config.storeKey, addr)
+			}
 		} else {
 			if obj.code != nil && obj.dirtyCode {
 				if len(obj.code) == 0 {
@@ -893,6 +897,12 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 		if measureSupply {
 			destroyed.Add(destroyed, balanceBefore.ToBig())
 			destroyed.Sub(destroyed, sk.GetBalance(ctx, addr).ToBig())
+		}
+	}
+	// A post-hook can restore the original SDK value without changing its KV bytes.
+	if config := storageOverridesFromContext(ctx); config != nil && config.baseline != nil {
+		for addr, fields := range s.journal.accountWrites() {
+			overrides.RecordFields(ctx, config.storeKey, addr, fields)
 		}
 	}
 	if destroyed.Sign() != 0 {

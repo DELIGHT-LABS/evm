@@ -53,6 +53,20 @@ func TestTxRejectError(t *testing.T) {
 		require.Equal(t, []byte{0xde, 0xad, 0xbe, 0xef}, err.RevertData())
 	})
 
+	t.Run("joined RPC data is preserved unless the outer rejection supplies ABI", func(t *testing.T) {
+		upstream := &syntheticRPCError{message: "upstream", code: 3, data: map[string]any{"reason": "upstream"}}
+		joined := fmt.Errorf("wrapped: %w", errors.Join(upstream, errors.New("context")))
+		resolved := ResolveTxRejectError(joined)
+		require.IsType(t, &TxRejectError{}, resolved)
+		require.Equal(t, upstream.data, resolved.(*TxRejectError).ErrorData())
+		require.Equal(t, "0xcafe", NewTxRejectError(joined, []byte{0xca, 0xfe}).ErrorData())
+
+		child := NewTxRejectError(upstream, []byte{0xde, 0xad})
+		resolved = ResolveTxRejectError(errors.Join(child, errors.New("context")))
+		require.Equal(t, upstream.data, resolved.(*TxRejectError).ErrorData())
+		require.Equal(t, child.RevertData(), resolved.(*TxRejectError).RevertData())
+	})
+
 	t.Run("Cosmos error identity and ABCI key are preserved", func(t *testing.T) {
 		cause := errorsmod.Wrap(sdkerrors.ErrUnauthorized, "ante rejected transaction")
 		err := NewTxRejectError(cause, []byte{0xca, 0xfe})

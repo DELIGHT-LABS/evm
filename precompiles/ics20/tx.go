@@ -131,6 +131,9 @@ func (p *Precompile) transferWithStateDB(ctx sdk.Context, stateDB *statedb.State
 	if balance.Amount.GTE(msg.Token.Amount) {
 
 		defer func() {
+			if ctx.IsReplay() {
+				return
+			}
 			telemetry.IncrCounterWithLabels(
 				[]string{"erc20", "ibc", "transfer", "total"},
 				1,
@@ -154,6 +157,9 @@ func (p *Precompile) transferWithStateDB(ctx sdk.Context, stateDB *statedb.State
 	}
 
 	defer func() {
+		if ctx.IsReplay() {
+			return
+		}
 		telemetry.IncrCounterWithLabels(
 			[]string{"erc20", "ibc", "transfer", "total"},
 			1,

@@ -23,12 +23,12 @@ func TestPrepareCallEVMTracingReusesContextManager(t *testing.T) {
 	manager.Hooks().OnEnter(0, 0, common.Address{}, common.Address{}, nil, 0, nil)
 	defer manager.Hooks().OnExit(0, nil, 0, nil, false)
 	factoryCalls := 0
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		return factoryCtx, nil
 	})
 
-	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -63,12 +63,12 @@ func TestPrepareCallEVMTracingPrefersStateDBManager(t *testing.T) {
 		callManager,
 	)
 	factoryCalls := 0
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		return factoryCtx, nil
 	})
 
-	actualCtx, hooks := k.prepareCallEVMTracing(callCtx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(callCtx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -88,13 +88,13 @@ func TestPrepareCallEVMTracingReplacesInactiveManagers(t *testing.T) {
 
 	var factoryManager *vmtracer.Manager
 	factoryCalls := 0
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		factoryManager, _ = vmtracer.FromContext(factoryCtx)
 		return factoryCtx, nil
 	})
 
-	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -116,7 +116,7 @@ func TestPrepareCallEVMTracingUsesActiveContextManagerOverInactiveStateDBManager
 	defer activeManager.Hooks().OnExit(0, nil, 0, nil, false)
 	ctx = vmtracer.WithManager(ctx, activeManager)
 
-	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true)
+	actualCtx, hooks := k.prepareCallEVMTracing(ctx, stateDB, core.Message{}, statedb.NewEmptyTxConfig(), true, vmtracer.ModeInternal)
 
 	actualManager, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)

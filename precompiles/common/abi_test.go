@@ -24,6 +24,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
+
+	vmtypes "github.com/cosmos/evm/x/vm/types"
 )
 
 func TestMakeTopic(t *testing.T) {
@@ -451,10 +453,10 @@ func TestSetupABIDecodedSizeLimit(t *testing.T) {
 			input := append(append([]byte{}, testABI.Methods[tc.method].ID...), tc.input...)
 			method, args, err := SetupABI(testABI, &vm.Contract{Input: input}, false, isTx)
 			if tc.expErr != "" {
-				var carrier RevertDataCarrier
+				var carrier vmtypes.RevertDataCarrier
 				require.ErrorAs(t, err, &carrier)
 				expected := NewRevertWithSolidityError(testABI, SolidityErrABISetupFailed, tc.expErr)
-				require.Equal(t, expected.(RevertDataCarrier).RevertData(), carrier.RevertData())
+				require.Equal(t, expected.(vmtypes.RevertDataCarrier).RevertData(), carrier.RevertData())
 				return
 			}
 			require.NoError(t, err)

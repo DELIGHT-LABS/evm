@@ -24,6 +24,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
 
+	"github.com/cosmos/evm/x/vm/store/overrides"
+
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -50,6 +52,21 @@ func newJournal() *journal {
 	return &journal{
 		dirties: make(map[common.Address]int),
 	}
+}
+
+func (j *journal) accountWrites() map[common.Address]overrides.Fields {
+	writes := make(map[common.Address]overrides.Fields)
+	for _, entry := range j.entries {
+		switch change := entry.(type) {
+		case codeChange:
+			writes[*change.account] |= overrides.TrackCode
+		case balanceChange:
+			writes[*change.account] |= overrides.TrackBalance
+		case nonceChange:
+			writes[*change.account] |= overrides.TrackNonce
+		}
+	}
+	return writes
 }
 
 // sortedDirties sort the dirty addresses for deterministic iteration

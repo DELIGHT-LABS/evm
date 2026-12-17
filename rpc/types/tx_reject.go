@@ -20,8 +20,9 @@ type rpcDataError interface {
 // checks. ResolveTxRejectError supplies shared error mapping; this type owns the
 // RPC representation and cause preservation.
 type TxRejectError struct {
-	cause error
-	data  []byte
+	cause         error
+	data          []byte
+	inheritedData rpcDataError
 }
 
 // NewTxRejectError returns an RPC-compatible transaction rejection
@@ -54,9 +55,22 @@ func (e *TxRejectError) ErrorCode() int {
 }
 
 func (e *TxRejectError) ErrorData() interface{} {
-	var dataErr rpcDataError
-	if errors.As(e.cause, &dataErr) {
-		return dataErr.ErrorData()
+	if len(e.data) == 0 {
+		// Without an explicit ABI, preserve existing RPC data even across joins.
+		var dataErr rpcDataError
+		if errors.As(e.cause, &dataErr) {
+			return dataErr.ErrorData()
+		}
+		return "0x"
+	}
+	// A child of a join cannot override the enclosing rejection's own ABI.
+	for cause := e.cause; cause != nil; cause = errors.Unwrap(cause) {
+		if dataErr, ok := cause.(rpcDataError); ok {
+			return dataErr.ErrorData()
+		}
+	}
+	if e.inheritedData != nil {
+		return e.inheritedData.ErrorData()
 	}
 	return "0x" + hex.EncodeToString(e.data)
 }

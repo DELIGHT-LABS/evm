@@ -71,18 +71,18 @@ func NewAPI(
 
 // TraceTransaction returns the structured logs created during the execution of EVM
 // and returns them as a JSON object.
-func (a *API) TraceTransaction(hash common.Hash, config *rpctypes.TraceConfig) (interface{}, error) {
+func (a *API) TraceTransaction(ctx context.Context, hash common.Hash, config *rpctypes.TraceConfig) (interface{}, error) {
 	a.logger.Debug("debug_traceTransaction", "hash", hash)
-	ctx, span := tracer.Start(context.Background(), "eth_traceTransaction", trace.WithAttributes(attribute.String("hash", hash.String())))
+	ctx, span := tracer.Start(ctx, "eth_traceTransaction", trace.WithAttributes(attribute.String("hash", hash.String())))
 	defer span.End()
 	return a.backend.TraceTransaction(ctx, hash, config)
 }
 
 // TraceBlockByNumber returns the structured logs created during the execution of
 // EVM and returns them as a JSON object.
-func (a *API) TraceBlockByNumber(height rpctypes.BlockNumber, config *rpctypes.TraceConfig) (res []*evmtypes.TxTraceResult, err error) {
+func (a *API) TraceBlockByNumber(ctx context.Context, height rpctypes.BlockNumber, config *rpctypes.TraceConfig) (res []*evmtypes.TxTraceResult, err error) {
 	a.logger.Debug("debug_traceBlockByNumber", "height", height)
-	ctx, span := tracer.Start(context.Background(), "eth_traceBlockByNumber", trace.WithAttributes(attribute.Int64("height", int64(height))))
+	ctx, span := tracer.Start(ctx, "eth_traceBlockByNumber", trace.WithAttributes(attribute.Int64("height", int64(height))))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 	if height == 0 {
 		return nil, errors.New("genesis is not traceable")
@@ -93,15 +93,18 @@ func (a *API) TraceBlockByNumber(height rpctypes.BlockNumber, config *rpctypes.T
 		a.logger.Debug("get block failed", "height", height, "error", err.Error())
 		return nil, err
 	}
+	if resBlock == nil || resBlock.Block == nil {
+		return nil, errors.New("block not found")
+	}
 
 	return a.backend.TraceBlock(ctx, rpctypes.BlockNumber(resBlock.Block.Height), config, resBlock)
 }
 
 // TraceBlockByHash returns the structured logs created during the execution of
 // EVM and returns them as a JSON object.
-func (a *API) TraceBlockByHash(hash common.Hash, config *rpctypes.TraceConfig) ([]*evmtypes.TxTraceResult, error) {
+func (a *API) TraceBlockByHash(ctx context.Context, hash common.Hash, config *rpctypes.TraceConfig) ([]*evmtypes.TxTraceResult, error) {
 	a.logger.Debug("debug_traceBlockByHash", "hash", hash)
-	ctx, span := tracer.Start(context.Background(), "eth_traceBlockByHash")
+	ctx, span := tracer.Start(ctx, "eth_traceBlockByHash")
 	defer span.End()
 	// Get CometBFT Block
 	resBlock, err := a.backend.CometBlockByHash(ctx, hash)

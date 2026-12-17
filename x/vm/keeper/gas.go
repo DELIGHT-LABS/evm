@@ -1,6 +1,8 @@
 package keeper
 
 import (
+	"errors"
+	"fmt"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/core"
@@ -45,7 +47,7 @@ func (k *Keeper) RefundGas(ctx sdk.Context, msg core.Message, leftoverGas uint64
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 
 	// Return EVM tokens for remaining gas, exchanged at the original rate.
-	remaining := new(big.Int).Mul(new(big.Int).SetUint64(leftoverGas), msg.GasPrice)
+	remaining := gasRefundAmount(leftoverGas, msg.GasPrice)
 
 	switch remaining.Sign() {
 	case -1:
@@ -95,4 +97,54 @@ func GasToRefund(availableRefund, gasConsumed, refundQuotient uint64) uint64 {
 		return availableRefund
 	}
 	return refund
+}
+
+func gasRefundAmount(unused uint64, gasPrice *big.Int) *big.Int {
+	return new(big.Int).Mul(new(big.Int).SetUint64(unused), gasPrice)
+}
+
+// Compare by subtraction so even an overflowing sum is a shortfall.
+func hasUpfrontGasBudget(limit, intrinsic, preGas uint64) bool {
+	return intrinsic <= limit && preGas <= limit-intrinsic
+}
+
+// calculateUpfrontGas returns the gas to deduct before CALL/CREATE. The Prague data
+// floor is a minimum gas limit, not an additional upfront charge.
+func (k *Keeper) calculateUpfrontGas(ctx sdk.Context, msg core.Message, cfg *params.ChainConfig, preGas uint64, isPrague bool) (uint64, error) {
+	intrinsic, err := k.GetEthIntrinsicGas(ctx, msg, cfg, msg.To == nil)
+	if err != nil {
+		return 0, errorsmod.Wrap(err, "intrinsic gas failed")
+	}
+	if !hasUpfrontGasBudget(msg.GasLimit, intrinsic, preGas) {
+		return 0, errorsmod.Wrap(core.ErrIntrinsicGas, "apply message")
+	}
+	if isPrague {
+		floor, err := core.FloorDataGas(msg.Data)
+		if err != nil {
+			return 0, err
+		}
+		if msg.GasLimit < floor {
+			return 0, fmt.Errorf("%w: have %d, want %d", core.ErrFloorDataGas, msg.GasLimit, floor)
+		}
+	}
+	return intrinsic + preGas, nil
+}
+
+// isGasValidationError matches intrinsic or floor gas failures without a joined
+// error or domain rejection. Overflow is also a validation failure, but raising
+// the gas limit cannot fix it, so shortfall checks exclude it.
+func isGasValidationError(err error, includeGasUintOverflow bool) bool {
+	for err != nil {
+		switch err.(type) {
+		case types.MultiErrorUnwrapper, types.RevertDataCarrier:
+			return false
+		}
+		next := errors.Unwrap(err)
+		if next == nil {
+			return errors.Is(err, core.ErrIntrinsicGas) || errors.Is(err, core.ErrFloorDataGas) ||
+				(includeGasUintOverflow && errors.Is(err, core.ErrGasUintOverflow))
+		}
+		err = next
+	}
+	return false
 }
