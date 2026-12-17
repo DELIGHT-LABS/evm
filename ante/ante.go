@@ -72,6 +72,17 @@ func (options HandlerOptions) Validate() error {
 // transaction-level processing (e.g. fee payment, signature verification) before
 // being passed onto it's respective handler.
 func NewAnteHandler(options HandlerOptions) sdk.AnteHandler {
+	// Construct once at startup: the SDK constructor writes the global fee recipient.
+	var txFeeChecker ante.TxFeeChecker
+	if options.DynamicFeeChecker {
+		txFeeChecker = checkDynamicFee
+	}
+	recipient := ante.FeeRecipientModule
+	deduct := ante.NewDeductFeeDecorator(options.AccountKeeper, options.BankKeeper, options.FeegrantKeeper, txFeeChecker)
+	if recipient != "" {
+		deduct = deduct.WithFeeRecipientModule(recipient)
+	}
+
 	extensionOptionsEthereumTx := "/" + proto.MessageName(&types.ExtensionOptionsEthereumTx{})
 	extensionOptionsDynamicFeeTx := "/" + proto.MessageName(&antetypes.ExtensionOptionDynamicFeeTx{})
 	return func(
@@ -89,7 +100,7 @@ func NewAnteHandler(options HandlerOptions) sdk.AnteHandler {
 					anteHandler = newMonoEVMAnteHandler(ctx, options)
 				case extensionOptionsDynamicFeeTx:
 					// cosmos-sdk tx with dynamic fee extension
-					anteHandler = newCosmosAnteHandler(ctx, options)
+					anteHandler = newCosmosAnteHandler(ctx, options, deduct)
 				default:
 					return ctx, errorsmod.Wrapf(
 						errortypes.ErrUnknownExtensionOptions,
@@ -104,7 +115,7 @@ func NewAnteHandler(options HandlerOptions) sdk.AnteHandler {
 		// handle as totally normal Cosmos SDK tx
 		switch tx.(type) {
 		case sdk.Tx:
-			anteHandler = newCosmosAnteHandler(ctx, options)
+			anteHandler = newCosmosAnteHandler(ctx, options, deduct)
 		default:
 			return ctx, errorsmod.Wrapf(errortypes.ErrUnknownRequest, "invalid transaction type: %T", tx)
 		}

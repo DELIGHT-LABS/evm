@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/stretchr/testify/require"
 
@@ -25,11 +24,13 @@ func (t *testExecutionTracer) Hooks() *tracing.Hooks {
 	return t.hooks
 }
 
+func (*testExecutionTracer) TakeExecutionGas() uint64 { return 0 }
+
 func TestPrepareTracingInstallsSessionTracerWithoutApplicationFactories(t *testing.T) {
 	k := Keeper{}
 	ctx := sdk.Context{}.WithContext(context.Background())
 
-	actualCtx, hooks := k.prepareTracing(ctx, core.Message{}, statedb.NewEmptyTxConfig(), false)
+	actualCtx, hooks := k.prepareTracing(ctx, txCandidateInput{}, false)
 	require.NotNil(t, hooks)
 	_, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -53,7 +54,7 @@ func TestPrepareTracingInstallsApplicationFactories(t *testing.T) {
 	txConfig := statedb.NewTxConfig(common.HexToHash("0x1"), 7)
 	calls := 0
 
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		manager, ok := vmtracer.FromContext(factoryCtx)
 		require.True(t, ok)
 		require.NotNil(t, manager)
@@ -67,7 +68,7 @@ func TestPrepareTracingInstallsApplicationFactories(t *testing.T) {
 		}}
 	})
 
-	actualCtx, hooks := k.prepareTracing(ctx, core.Message{}, txConfig, true)
+	actualCtx, hooks := k.prepareTracing(ctx, txCandidateInput{txConfig: txConfig}, true)
 	require.NotNil(t, hooks)
 	_, ok := vmtracer.FromContext(actualCtx)
 	require.True(t, ok)
@@ -87,10 +88,10 @@ func TestPrepareTracingWithBasePreservesDispatchOrder(t *testing.T) {
 			},
 		}
 	}
-	k.SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		return ctx, &testExecutionTracer{hooks: newHooks("global")}
 	})
-	ctx, hooks := k.prepareTracingWithBase(ctx, core.Message{}, statedb.NewEmptyTxConfig(), false, newHooks("base"))
+	ctx, hooks := k.prepareTracing(ctx, txCandidateInput{tracer: newHooks("base")}, false)
 	uninstall, err := vmsessiontracer.Install(ctx, vmsessiontracer.New(newHooks("session")))
 	require.NoError(t, err)
 	defer uninstall()

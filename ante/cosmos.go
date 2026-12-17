@@ -3,6 +3,7 @@ package ante
 import (
 	cosmosante "github.com/cosmos/evm/ante/cosmos"
 	evmante "github.com/cosmos/evm/ante/evm"
+	feemarkettypes "github.com/cosmos/evm/x/feemarket/types"
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 	ibcante "github.com/cosmos/ibc-go/v11/modules/core/ante"
 
@@ -11,13 +12,17 @@ import (
 	sdkvesting "github.com/cosmos/cosmos-sdk/x/auth/vesting/types"
 )
 
+type feeParamsKey struct{}
+
+func checkDynamicFee(ctx sdk.Context, tx sdk.Tx) (sdk.Coins, int64, error) {
+	params := ctx.Value(feeParamsKey{}).(*feemarkettypes.Params)
+	check := evmante.NewDynamicFeeChecker(params)
+	return check(ctx, tx)
+}
+
 // newCosmosAnteHandler creates the default ante handler for Cosmos transactions
-func newCosmosAnteHandler(ctx sdk.Context, options HandlerOptions) sdk.AnteHandler {
+func newCosmosAnteHandler(ctx sdk.Context, options HandlerOptions, deduct ante.DeductFeeDecorator) sdk.AnteHandler {
 	feemarketParams := options.FeeMarketKeeper.GetParams(ctx)
-	var txFeeChecker ante.TxFeeChecker
-	if options.DynamicFeeChecker {
-		txFeeChecker = evmante.NewDynamicFeeChecker(&feemarketParams)
-	}
 
 	decorators := []sdk.AnteDecorator{
 		cosmosante.NewRejectMessagesDecorator(), // reject MsgEthereumTxs
@@ -32,7 +37,7 @@ func newCosmosAnteHandler(ctx sdk.Context, options HandlerOptions) sdk.AnteHandl
 		ante.NewValidateMemoDecorator(options.AccountKeeper),
 		cosmosante.NewMinGasPriceDecorator(&feemarketParams),
 		ante.NewConsumeGasForTxSizeDecorator(options.AccountKeeper),
-		ante.NewDeductFeeDecorator(options.AccountKeeper, options.BankKeeper, options.FeegrantKeeper, txFeeChecker),
+		deduct,
 		// SetPubKeyDecorator must be called before all signature verification decorators
 		ante.NewSetPubKeyDecorator(options.AccountKeeper),
 		ante.NewValidateSigCountDecorator(options.AccountKeeper),
@@ -43,5 +48,12 @@ func newCosmosAnteHandler(ctx sdk.Context, options HandlerOptions) sdk.AnteHandl
 	if options.IBCKeeper != nil {
 		decorators = append(decorators, ibcante.NewRedundantRelayDecorator(options.IBCKeeper))
 	}
-	return sdk.ChainAnteDecorators(decorators...)
+	handler := sdk.ChainAnteDecorators(decorators...)
+	if !options.DynamicFeeChecker {
+		return handler
+	}
+	return func(ctx sdk.Context, tx sdk.Tx, sim bool) (sdk.Context, error) {
+		// Reuse the pre-setup read so fee checking incurs no extra KV gas.
+		return handler(ctx.WithValue(feeParamsKey{}, &feemarketParams), tx, sim)
+	}
 }

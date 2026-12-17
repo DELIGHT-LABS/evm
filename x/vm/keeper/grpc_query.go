@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,10 +13,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/eth/tracers"
-	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -29,12 +29,14 @@ import (
 	"github.com/cosmos/evm/utils"
 	evmante "github.com/cosmos/evm/x/vm/ante"
 	"github.com/cosmos/evm/x/vm/statedb"
+	"github.com/cosmos/evm/x/vm/store/overrides"
+	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	"github.com/cosmos/evm/x/vm/types"
 
 	sdkmath "cosmossdk.io/math"
 
-	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
 
 var _ types.QueryServer = Keeper{}
@@ -251,6 +253,58 @@ func (k Keeper) Params(c context.Context, _ *types.QueryParamsRequest) (_ *types
 	}, nil
 }
 
+func decodeCall(argsJSON, overridesJSON []byte) (types.TransactionArgs, *rpctypes.StateOverride, error) {
+	var args types.TransactionArgs
+	var overrides *rpctypes.StateOverride
+	if len(overridesJSON) > 0 {
+		if err := json.Unmarshal(overridesJSON, &overrides); err != nil {
+			return args, nil, status.Errorf(codes.InvalidArgument, "invalid state overrides format: %s", err)
+		}
+	}
+	if err := json.Unmarshal(argsJSON, &args); err != nil {
+		return args, nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return args, overrides, nil
+}
+
+func callCandidate(mode vmtracer.ExecutionMode, args types.TransactionArgs, msg *core.Message, cfg *statedb.EVMConfig, overrides *rpctypes.StateOverride) txCandidateInput {
+	// Represent a fixed gas price as equal fee caps so ToTransaction keeps
+	// the SetCode authorizations visible to OnTxStart.
+	if args.AuthorizationList != nil && args.GasPrice != nil {
+		args.MaxFeePerGas = args.GasPrice
+		args.MaxPriorityFeePerGas = args.GasPrice
+		args.GasPrice = nil
+	}
+
+	return txCandidateInput{
+		msg: *msg, tx: args.ToTransaction(ethtypes.LegacyTxType), cfg: cfg,
+		txConfig: statedb.NewEmptyTxConfig(), overrides: overrides, mode: mode,
+	}
+}
+
+// prepareCallMessage uses the selected block's fee, not the fee calculated
+// from that block for its successor. cfg belongs to this request.
+func (k *Keeper) prepareCallMessage(ctx sdk.Context, args *types.TransactionArgs, cfg *statedb.EVMConfig, gasCap uint64, overrides *rpctypes.StateOverride) (*core.Message, error) {
+	from := args.GetFrom()
+	nonce := hexutil.Uint64(k.GetNonce(ctx, from))
+	if overrides != nil && (*overrides)[from].Nonce != nil {
+		nonce = *(*overrides)[from].Nonce
+	}
+	args.Nonce = &nonce
+	if err := args.CallDefaults(gasCap, cfg.BaseFee, types.GetEthChainConfig().ChainID); err != nil {
+		return nil, err
+	}
+	if args.To == nil && (args.AuthorizationList != nil || args.BlobHashes != nil) {
+		return nil, errors.New("authorization and blob transactions require a recipient")
+	}
+	msg := args.ToMessage(cfg.BaseFee, true, true)
+	// Match geth's call and gas estimator when the caller pays no gas.
+	if msg.GasPrice.Sign() == 0 {
+		cfg.BaseFee = new(big.Int)
+	}
+	return msg, nil
+}
+
 // EthCall implements eth_call rpc api.
 func (k Keeper) EthCall(c context.Context, req *types.EthCallRequest) (_ *types.MsgEthereumTxResponse, err error) {
 	defer func() { err = rpctypes.QueryError(c, err) }()
@@ -262,18 +316,9 @@ func (k Keeper) EthCall(c context.Context, req *types.EthCallRequest) (_ *types.
 	ctx, span := ctx.StartSpan(tracer, "EthCall", trace.WithAttributes(attribute.String("proposer", req.ProposerAddress.String())))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 
-	var overrides *rpctypes.StateOverride
-	if len(req.Overrides) > 0 {
-		overrides = new(rpctypes.StateOverride)
-		if err := json.Unmarshal(req.Overrides, overrides); err != nil {
-			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("invalid state overrides format: %s", err.Error()))
-		}
-	}
-
-	var args types.TransactionArgs
-	err = json.Unmarshal(req.Args, &args)
+	args, overrides, err := decodeCall(req.Args, req.Overrides)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, err
 	}
 
 	cfg, err := k.EVMConfig(ctx, GetProposerAddress(ctx, req.ProposerAddress))
@@ -281,26 +326,25 @@ func (k Keeper) EthCall(c context.Context, req *types.EthCallRequest) (_ *types.
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	// ApplyMessageWithConfig expect correct nonce set in msg
-	nonce := k.GetNonce(ctx, args.GetFrom())
-	args.Nonce = (*hexutil.Uint64)(&nonce)
-
-	if err := args.CallDefaults(req.GasCap, cfg.BaseFee, types.GetEthChainConfig().ChainID); err != nil {
+	msg, err := k.prepareCallMessage(ctx, &args, cfg, req.GasCap, overrides)
+	if err != nil {
 		return nil, rpctypes.QueryErrorWithStatus(c, codes.InvalidArgument, err)
 	}
 
-	msg := args.ToMessage(cfg.BaseFee, false, false)
-	txConfig := statedb.NewEmptyTxConfig()
-	ctx, tracingHooks := k.prepareTracing(ctx, *msg, txConfig, false)
-
-	// pass false to not commit StateDB
-	stateDB := statedb.New(ctx, &k, txConfig)
-	res, err := k.ApplyMessageWithConfig(ctx, stateDB, *msg, tracingHooks, false, false, cfg, txConfig, false, overrides)
+	input := callCandidate(vmtracer.ModeCall, args, msg, cfg, overrides)
+	candidate, err := k.runTxCandidate(ctx, input)
 	if err != nil {
-		return nil, rpctypes.QueryErrorWithStatus(c, codes.Internal, err)
+		return nil, simulationQueryError(c, candidate, err)
 	}
 
-	return res, nil
+	return candidate.response, nil
+}
+
+func simulationQueryError(ctx context.Context, candidate *txCandidateResult, err error) error {
+	if candidate == nil || candidate.isIntrinsicOrFloorGasShortfall(err) {
+		return rpctypes.QueryErrorWithStatus(ctx, codes.InvalidArgument, err)
+	}
+	return rpctypes.QueryErrorWithStatus(ctx, codes.Internal, err)
 }
 
 // EstimateGas implements eth_estimateGas rpc api.
@@ -323,22 +367,13 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	ctx, span := ctx.StartSpan(tracer, "EstimateGasInternal", trace.WithAttributes(attribute.String("proposer", req.ProposerAddress.String())))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
 
-	var overrides *rpctypes.StateOverride
-	if len(req.Overrides) > 0 {
-		overrides = new(rpctypes.StateOverride)
-		if err := json.Unmarshal(req.Overrides, overrides); err != nil {
-			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("invalid state overrides format: %s", err.Error()))
-		}
-	}
-
 	if req.GasCap < ethparams.TxGas {
 		return nil, status.Errorf(codes.InvalidArgument, "gas cap cannot be lower than %d", ethparams.TxGas)
 	}
 
-	var args types.TransactionArgs
-	err = json.Unmarshal(req.Args, &args)
+	args, overrides, err := decodeCall(req.Args, req.Overrides)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, err
 	}
 
 	// Binary search the gas requirement, as it may be higher than the amount used
@@ -382,31 +417,22 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	estimateCtx := ctx
 	executionOverrides := overrides
 	if overrides != nil {
-		estimateCtx, executionOverrides, err = k.prepareEstimateSenderOverrides(ctx, args.GetFrom(), overrides, txConfig, hi)
+		estimateCtx, executionOverrides, err = k.prepareSenderOverrides(ctx, args.GetFrom(), overrides, txConfig, hi)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// ApplyMessageWithConfig expects the effective nonce set in msg.
-	nonce := k.GetNonce(estimateCtx, args.GetFrom())
-	args.Nonce = (*hexutil.Uint64)(&nonce)
-
-	if args.Gas == nil {
-		args.Gas = new(hexutil.Uint64)
-	}
-	if err := args.CallDefaults(req.GasCap, cfg.BaseFee, types.GetEthChainConfig().ChainID); err != nil {
+	msg, err := k.prepareCallMessage(estimateCtx, &args, cfg, req.GasCap, executionOverrides)
+	if err != nil {
 		return nil, rpctypes.QueryErrorWithStatus(c, codes.InvalidArgument, err)
 	}
-	// convert the tx args to an ethereum message
-	msg := args.ToMessage(cfg.BaseFee, true, true)
-	txType := args.TxType(ethtypes.LegacyTxType)
 
 	// Recap the highest gas limit with account's available balance.
 	if msg.GasFeeCap.BitLen() != 0 {
 		baseDenom := types.GetEVMCoinDenom()
 
-		balance := k.bankWrapper.SpendableCoin(estimateCtx, sdk.AccAddress(args.From.Bytes()), baseDenom)
+		balance := k.bankWrapper.SpendableCoin(estimateCtx, sdk.AccAddress(msg.From.Bytes()), baseDenom)
 		available := balance.Amount
 		transfer := "0"
 		if args.Value != nil {
@@ -431,6 +457,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	}
 
 	hasHooks := k.HasHooks()
+	var sawTracerGas bool
 	var lastCandidate *txCandidateResult
 	// NOTE: the errors from the executable below should be consistent with go-ethereum,
 	// so we don't wrap them with the gRPC status code
@@ -442,40 +469,26 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 		}
 		// update the message with the new gas value
 		msg.GasLimit = gas
+		*args.Gas = hexutil.Uint64(gas)
 		lastCandidate = nil
 
 		tmpCtx := estimateCtx
+		input := callCandidate(vmtracer.ModeEstimateGas, args, msg, cfg, executionOverrides)
 		if fromType == types.RPC {
-			tmpCtx, err = k.prepareEstimateCandidateContext(estimateCtx, *msg, nonce, hasHooks)
-			if err != nil {
-				return true, nil, err
-			}
+			tmpCtx = withViewGasRetry(estimateCtx, gas < hi)
+		} else {
+			input.internalEstimate = true
 		}
-		if !hasHooks {
-			// Each gas candidate owns a fresh tracing lifecycle.
-			tmpCtx, tracingHooks := k.prepareTracing(tmpCtx, *msg, txConfig, false)
-			// pass false to not commit StateDB
-			stateDB := statedb.New(tmpCtx, &k, txConfig)
-			rsp, err = k.ApplyMessageWithConfig(tmpCtx, stateDB, *msg, tracingHooks, false, false, cfg, txConfig, false, executionOverrides)
-			if err != nil {
-				if errors.Is(err, core.ErrIntrinsicGas) || errors.Is(err, core.ErrFloorDataGas) {
-					return true, nil, nil // Special case, raise gas limit
-				}
-				return true, nil, err // Bail out
-			}
-			return len(rsp.VmError) > 0, rsp, nil
+		candidate, candidateErr := k.runTxCandidate(tmpCtx, input)
+		if candidate != nil && (candidate.tracerGas != 0 || candidate.tracerBudgetExceeded) {
+			sawTracerGas = true
 		}
-
-		candidate, candidateErr := k.runTxCandidate(tmpCtx, txCandidateInput{
-			msg:       *msg,
-			txType:    txType,
-			cfg:       cfg,
-			txConfig:  txConfig,
-			overrides: executionOverrides,
-			simulate:  true,
-		})
 		if candidateErr != nil {
-			if errors.Is(candidateErr, core.ErrIntrinsicGas) || errors.Is(candidateErr, core.ErrFloorDataGas) {
+			if types.IsEstimateGasBudgetError(candidateErr) {
+				return true, nil, nil // Execution was limited by this gas candidate.
+			}
+			// A tracer can fail before gas validation, even without an EVM response.
+			if candidate != nil && candidate.isIntrinsicOrFloorGasShortfall(candidateErr) {
 				return true, nil, nil // Special case, raise gas limit
 			}
 			return true, nil, candidateErr // Bail out
@@ -484,9 +497,6 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			return true, nil, fmt.Errorf("candidate execution returned no result")
 		}
 		lastCandidate = candidate
-		if candidate.outOfGas {
-			return true, candidate.response, nil
-		}
 		return candidate.response.Failed(), candidate.response, nil
 	}
 
@@ -501,17 +511,18 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	if len(msg.Data) == 0 && msg.To != nil {
 		acct := k.GetAccountWithoutBalance(ctx, *msg.To)
 		if acct == nil || !acct.HasCodeHash() {
+			// This optional shortcut may fall back to the actual allowance, but
+			// a shortfall at that allowance must be returned to the caller.
 			failed, _, err := executable(ethparams.TxGas)
-			if hasHooks {
-				if err != nil {
-					return nil, err
+			if err != nil {
+				return nil, err
+			}
+			if !failed {
+				if !hasHooks && !sawTracerGas {
+					return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
 				}
-				if !failed {
-					hi = ethparams.TxGas
-					shortcutSucceeded = true
-				}
-			} else if err == nil && !failed {
-				return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
+				hi = ethparams.TxGas
+				shortcutSucceeded = true
 			}
 		}
 	}
@@ -524,20 +535,15 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			return nil, err
 		}
 		if failed {
-			// Preserve Cosmos error semantics when the cap is reached
-			if hi == gasCap {
-				if result != nil && result.VmError != vm.ErrOutOfGas.Error() {
-					if result.VmError == vm.ErrExecutionReverted.Error() {
-						return &types.EstimateGasResponse{
-							Ret:     result.Ret,
-							VmError: result.VmError,
-						}, nil
-					}
-					return nil, errors.New(result.VmError)
-				}
-				return nil, fmt.Errorf("gas required exceeds allowance (%d)", gasCap)
+			if result != nil && result.VmError == vm.ErrExecutionReverted.Error() {
+				return &types.EstimateGasResponse{
+					Ret:     result.Ret,
+					VmError: result.VmError,
+				}, nil
 			}
-			// If no larger allowance is available, fail fast
+			if hi == gasCap && result != nil && result.VmError != vm.ErrOutOfGas.Error() {
+				return nil, errors.New(result.VmError)
+			}
 			return nil, fmt.Errorf("gas required exceeds allowance (%d)", hi)
 		}
 
@@ -545,8 +551,8 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 		// with gasLimit set to the first execution's usedGas + gasRefund. Explicitly
 		// check that gas amount and use as a limit for the binary search.
 		optimisticUsed := result.MaxUsedGas
-		if hasHooks && lastCandidate != nil {
-			combinedRaw, carry := bits.Add64(lastCandidate.rawEVMGas, lastCandidate.hookGas, 0)
+		if lastCandidate != nil && (hasHooks || lastCandidate.tracerGas != 0) {
+			combinedRaw, carry := bits.Add64(lastCandidate.rawEVMGas, lastCandidate.tracerGas+lastCandidate.hookGas, 0)
 			if carry != 0 {
 				return nil, fmt.Errorf("%w: raw EVM and hook gas", types.ErrGasOverflow)
 			}
@@ -571,7 +577,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	if err != nil {
 		return nil, err
 	}
-	if hasHooks {
+	if hasHooks || sawTracerGas || (fromType == types.RPC && k.simulationPreValidator != nil) {
 		failed, _, err := executable(hi)
 		if err != nil {
 			return nil, err
@@ -583,45 +589,126 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	return &types.EstimateGasResponse{Gas: hi}, nil
 }
 
-func (k *Keeper) prepareEstimateCandidateContext(
-	parentCtx sdk.Context,
-	msg core.Message,
-	nonce uint64,
-	deductFees bool,
-) (sdk.Context, error) {
-	ctx, _ := parentCtx.CacheContext()
-	from := msg.From
-	account := k.GetAccount(ctx, from)
-	if account == nil {
-		newAccount := k.accountKeeper.NewAccountWithAddress(ctx, from[:])
-		k.accountKeeper.SetAccount(ctx, newAccount)
-		account = statedb.NewEmptyAccount()
-	}
-
-	if deductFees {
-		fees := txFeesFromGasPrice(msg.GasLimit, msg.GasPrice, types.GetEVMCoinDenom())
-		if len(fees) > 0 {
-			if err := k.DeductTxCostsFromUserBalance(ctx, fees, from); err != nil {
-				return sdk.Context{}, err
+// Journal-only simulations retain overrides and SSTOREs in the live StateDB.
+// Only simulations with hooks need to resolve writes across SDK caches.
+func (k *Keeper) trackSimulationOverrides(ctx sdk.Context, input txCandidateInput) (sdk.Context, *overrides.Tracker) {
+	accounts := *input.overrides
+	tracked := make(map[common.Address]overrides.Fields)
+	for addr, account := range accounts {
+		if account.State != nil || (account.StateDiff != nil && len(*account.StateDiff) != 0) {
+			tracked[addr] = overrides.TrackStorage
+		}
+		if account.Code != nil {
+			tracked[addr] |= overrides.TrackCode
+		}
+		// Sender fee and nonce preparation survive execution rollback.
+		if addr != input.msg.From {
+			if account.Nonce != nil {
+				tracked[addr] |= overrides.TrackNonce
 			}
-			account = k.GetAccount(ctx, from)
-			if account == nil {
-				return sdk.Context{}, fmt.Errorf("failed to prepare estimate account %s", from)
+			if account.Balance != nil && *account.Balance != nil {
+				tracked[addr] |= overrides.TrackBalance
 			}
 		}
 	}
+	if len(tracked) == 0 {
+		return ctx, nil
+	}
+	ctx = statedb.WithStorageOverrides(ctx, k.storeKey, func(addr common.Address) statedb.Storage {
+		if state := accounts[addr].State; state != nil {
+			return *state
+		}
+		return nil
+	})
+	cfg := overrides.Config{Store: k.storeKey, Codec: k.cdc, Overrides: tracked}
+	if input.tracer != nil {
+		cfg.Slots = func(addr common.Address) map[common.Hash]common.Hash {
+			account := accounts[addr]
+			if slots := cmp.Or(account.State, account.StateDiff); slots != nil {
+				return *slots
+			}
+			return nil
+		}
+	}
+	return overrides.TrackWrites(ctx, cfg)
+}
 
-	// EthIncrementSenderSequence runs after fee deduction during transaction delivery.
-	account.Nonce = nonce + 1
-	if err := k.SetAccount(ctx, from, *account); err != nil {
+// prepareSimulation mirrors the stateful part of ante in a disposable branch.
+// Estimate already materialized the sender overrides to cap its search by funds.
+func (k *Keeper) prepareSimulation(parent sdk.Context, input *txCandidateInput) (sdk.Context, error) {
+	msg := input.msg
+	ctx, _ := parent.CacheContext()
+	ctx = buildTraceCtx(ctx, msg.GasLimit)
+	var err error
+	if input.mode != vmtracer.ModeEstimateGas && input.overrides != nil {
+		ctx, input.overrides, err = k.prepareSenderOverrides(ctx, msg.From, input.overrides, input.txConfig, msg.GasLimit)
+		if err != nil {
+			return sdk.Context{}, err
+		}
+	}
+	if k.simulationPreValidator != nil {
+		// Discard validator writes. Bind the override journal for internal
+		// views, including full storage replacements which mask old slots.
+		check, _ := ctx.CacheContext()
+		if input.overrides != nil {
+			check, err = k.withSimulationBaseline(check, *input)
+			if err != nil {
+				return sdk.Context{}, err
+			}
+		}
+		input.preGas, err = k.simulationPreValidator(check, msg)
+		if err != nil {
+			return sdk.Context{}, err
+		}
+		if input.preGas != 0 {
+			intrinsic, err := k.GetEthIntrinsicGas(ctx, msg, types.GetEthChainConfig(), msg.To == nil)
+			if err != nil {
+				return sdk.Context{}, err
+			}
+			if !hasUpfrontGasBudget(msg.GasLimit, intrinsic, input.preGas) {
+				return sdk.Context{}, types.NewEstimateGasBudgetError(core.ErrIntrinsicGas)
+			}
+		}
+	}
+	cost := new(big.Int).Mul(new(big.Int).SetUint64(msg.GasLimit), msg.GasFeeCap)
+	cost.Add(cost, msg.Value)
+	if cost.Sign() > 0 && k.SpendableCoin(ctx, msg.From).ToBig().Cmp(cost) < 0 {
+		return sdk.Context{}, core.ErrInsufficientFunds
+	}
+	fees := txFeesFromGasPrice(msg.GasLimit, msg.GasPrice, types.GetEVMCoinDenom())
+	if len(fees) > 0 {
+		if err := k.DeductTxCostsFromUserBalance(ctx, fees, msg.From); err != nil {
+			return sdk.Context{}, err
+		}
+	}
+	account := k.GetAccountOrEmpty(ctx, msg.From)
+	account.Nonce = msg.Nonce + 1
+	if err := k.SetAccount(ctx, msg.From, account); err != nil {
 		return sdk.Context{}, err
 	}
-
-	// Exclude query preparation from the candidate's gas accounting.
 	return buildTraceCtx(ctx, msg.GasLimit), nil
 }
 
-func (k *Keeper) prepareEstimateSenderOverrides(
+// withSimulationBaseline gives validator and rollback views the request's
+// overrides without exposing writes from the discarded execution.
+func (k *Keeper) withSimulationBaseline(ctx sdk.Context, input txCandidateInput) (sdk.Context, error) {
+	db, ctx, err := k.simulationBaseline(ctx, input)
+	if err != nil {
+		return sdk.Context{}, err
+	}
+	return WithEVMViewState(statedb.WithStorageBaseline(ctx, db), db), nil
+}
+
+func (k *Keeper) simulationBaseline(ctx sdk.Context, input txCandidateInput) (*statedb.StateDB, sdk.Context, error) {
+	ctx = k.prepareOverrideContext(ctx, input.overrides)
+	db := statedb.New(ctx, k, input.txConfig)
+	if err := input.overrides.Apply(db, overriddenPrecompilesFromContext(ctx)); err != nil {
+		return nil, sdk.Context{}, fmt.Errorf("failed to apply state override: %w", err)
+	}
+	return db, ctx, nil
+}
+
+func (k *Keeper) prepareSenderOverrides(
 	parentCtx sdk.Context,
 	sender common.Address,
 	overrides *rpctypes.StateOverride,
@@ -653,9 +740,7 @@ func (k *Keeper) prepareEstimateSenderOverrides(
 	ctx, _ := parentCtx.CacheContext()
 	ctx = buildTraceCtx(ctx, gasLimit)
 	stateDB := statedb.New(ctx, k, txConfig)
-	blockTime := uint64(ctx.BlockTime().Unix()) // #nosec G115 -- int overflow is not a concern here
-	rules := types.GetEthChainConfig().Rules(big.NewInt(ctx.BlockHeight()), true, blockTime)
-	if _, err := k.applyStateOverrides(ctx, stateDB, rules, &senderOverrides); err != nil {
+	if err := senderOverrides.Apply(stateDB, nil); err != nil {
 		return sdk.Context{}, nil, fmt.Errorf("failed to apply state override: %w", err)
 	}
 	if err := stateDB.Commit(); err != nil {
@@ -665,17 +750,36 @@ func (k *Keeper) prepareEstimateSenderOverrides(
 	return ctx, &executionOverrides, nil
 }
 
-type traceTxConfig struct {
-	evmConfig      *statedb.EVMConfig
-	txConfig       statedb.TxConfig
-	traceConfig    *types.TraceConfig
-	commit         bool
-	stateOverrides *rpctypes.StateOverride
+// The legacy gRPC methods receive the parent state and an explicit EVM message list.
+func (k *Keeper) legacyTraceBlock(ctx sdk.Context, height int64, blockTime time.Time, hash string, maxGas int64, proposer sdk.ConsAddress) (sdk.Context, *statedb.EVMConfig, ethtypes.Signer, error) {
+	ctx, _ = ctx.CacheContext()
+	ctx = ctx.WithBlockHeight(max(height, 1)).WithBlockTime(blockTime).WithHeaderHash(common.Hex2Bytes(hash)).
+		WithConsensusParams(tmproto.ConsensusParams{Block: &tmproto.BlockParams{MaxGas: maxGas}})
+	cfg, err := k.EVMConfig(ctx, GetProposerAddress(ctx, proposer))
+	if err != nil {
+		return ctx, nil, nil, status.Errorf(codes.Internal, "failed to load evm config: %s", err)
+	}
+	if baseFee := k.feeMarketWrapper.CalculateBaseFee(ctx); baseFee != nil {
+		cfg.BaseFee = baseFee
+	}
+	signer := ethtypes.MakeSigner(types.GetEthChainConfig(), big.NewInt(ctx.BlockHeight()), uint64(ctx.BlockTime().Unix())) //#nosec G115
+	return ctx, cfg, signer, nil
 }
 
-// TraceTx configures a new tracer according to the provided configuration, and
-// executes the given message in the provided environment. The return value will
-// be tracer-dependent.
+func legacyCandidate(tx *types.MsgEthereumTx, index int, signer ethtypes.Signer, cfg *statedb.EVMConfig) (txCandidateInput, error) {
+	if tx == nil || tx.AsTransaction() == nil {
+		return txCandidateInput{}, status.Errorf(codes.Internal, "missing transaction at index %d", index)
+	}
+	ethTx := tx.AsTransaction()
+	msg, err := core.TransactionToMessage(ethTx, signer, cfg.BaseFee)
+	if err != nil {
+		return txCandidateInput{}, status.Errorf(codes.Internal, "failed to recover transaction %s: %s", ethTx.Hash(), err)
+	}
+	return txCandidateInput{msg: *msg, tx: ethTx, cfg: cfg, txConfig: statedb.NewTxConfig(ethTx.Hash(), uint(index))}, nil
+}
+
+// TraceTx simulates only the supplied EVM messages. It cannot reconstruct
+// SDK ante, fees or native predecessors. Use debug_traceTransaction for delivery replay.
 func (k Keeper) TraceTx(c context.Context, req *types.QueryTraceTxRequest) (_ *types.QueryTraceTxResponse, err error) {
 	if req == nil || req.Msg == nil {
 		return nil, status.Error(codes.InvalidArgument, "empty request")
@@ -697,102 +801,38 @@ func (k Keeper) TraceTx(c context.Context, req *types.QueryTraceTxRequest) (_ *t
 		return nil, status.Errorf(codes.InvalidArgument, "too many predecessors, got %d: limit %d", len(req.Predecessors), maxTracePredecessors)
 	}
 
-	// get the context of block beginning
-	requestedHeight := req.BlockNumber
-	if requestedHeight < 1 {
-		// In Ethereum, the genesis block height is 0, but in CometBFT, the genesis block height is 1.
-		// So here we set the minimum requested height to 1.
-		requestedHeight = 1
-	}
-
-	// the caller sets the `ctx.BlockHeight()` to be `requestedHeight - 1`, so we can get the context of block beginning
+	requestedHeight := max(req.BlockNumber, 1)
 	if requestedHeight > ctx.BlockHeight()+1 {
 		return nil, status.Errorf(codes.FailedPrecondition, "requested height [%d] must be less than or equal to current height [%d]", requestedHeight, ctx.BlockHeight())
 	}
-	// TODO: ideally, this query should validate that the block hash, predecessor transactions, and main trace tx actually existed in the block requested.
-	// These fields should not be defined by a user.
-	// For now, since the backend uses this query to run its traces, we cannot do much here. This needs to be refactored
-	// so that backend isn't using this method over gRPC, but directly.
-	// see: https://linear.app/cosmoslabs/issue/EVM-149/some-xvm-queries-are-meant-to-be-internal
-	ctx = ctx.WithBlockHeight(requestedHeight)
-	ctx = ctx.WithBlockTime(req.BlockTime)
-	ctx = ctx.WithHeaderHash(common.Hex2Bytes(req.BlockHash))
-
-	// to get the base fee we only need the block max gas in the consensus params
-	ctx = ctx.WithConsensusParams(tmproto.ConsensusParams{
-		Block: &tmproto.BlockParams{MaxGas: req.BlockMaxGas},
-	})
-
-	cfg, err := k.EVMConfig(ctx, GetProposerAddress(ctx, req.ProposerAddress))
+	ctx, cfg, signer, err := k.legacyTraceBlock(ctx, requestedHeight, req.BlockTime, req.BlockHash, req.BlockMaxGas, req.ProposerAddress)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to load evm config: %s", err.Error())
-	}
-
-	// compute and use base fee of the height that is being traced
-	baseFee := k.feeMarketWrapper.CalculateBaseFee(ctx)
-	if baseFee != nil {
-		cfg.BaseFee = baseFee
-	}
-
-	signer := ethtypes.MakeSigner(types.GetEthChainConfig(), big.NewInt(ctx.BlockHeight()), uint64(ctx.BlockTime().Unix())) //#nosec G115 -- int overflow is not a concern here
-	txConfig := statedb.NewEmptyTxConfig()
-
-	// gas used at this point corresponds to GetProposerAddress & CalculateBaseFee
-	// need to reset gas meter per transaction to be consistent with tx execution
-	// and avoid stacking the gas used of every predecessor in the same gas meter
-
-	ctx = evmante.BuildEvmExecutionCtx(ctx).
-		WithGasMeter(storetypes.NewGasMeter(maxPredecessorGas))
-	for i, tx := range req.Predecessors {
-		ethTx := tx.AsTransaction()
-		msg, err := core.TransactionToMessage(ethTx, signer, cfg.BaseFee)
-		if err != nil {
-			continue
-		}
-		msg.GasLimit = min(msg.GasLimit, maxPredecessorGas)
-		txConfig.TxHash = ethTx.Hash()
-		txConfig.TxIndex = uint(i)
-
-		ctx = buildTraceCtx(ctx, msg.GasLimit)
-		replayCtx, tracingHooks := k.prepareTracing(ctx, *msg, txConfig, true)
-		// we ignore the error here. this endpoint, ideally, is called internally from the ETH backend, which will call this query
-		// using all previous txs in the trace transaction's block. some of those _could_ be invalid transactions.
-		stateDB := statedb.New(replayCtx, &k, txConfig)
-		rsp, _ := k.ApplyMessageWithConfig(replayCtx, stateDB, *msg, tracingHooks, true, false, cfg, txConfig, false, nil)
-		if rsp != nil {
-			ctx.GasMeter().ConsumeGas(rsp.GasUsed, "evm predecessor tx")
-		}
-	}
-
-	tx := req.Msg.AsTransaction()
-	txConfig.TxHash = tx.Hash()
-	if len(req.Predecessors) > 0 {
-		txConfig.TxIndex++
-	}
-
-	result, err := k.traceTx(ctx, signer, tx, traceTxConfig{
-		evmConfig:   cfg,
-		txConfig:    txConfig,
-		traceConfig: req.TraceConfig,
-	})
-	if err != nil {
-		// error will be returned with detail status from traceTx
 		return nil, err
 	}
-
-	resultData, err := json.Marshal(result)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+	for i, tx := range req.Predecessors {
+		input, err := legacyCandidate(tx, i, signer, cfg)
+		if err != nil {
+			return nil, err
+		}
+		input.msg.GasLimit = min(input.msg.GasLimit, maxPredecessorGas)
+		candidate, replayErr := k.runTxCandidate(buildTraceCtx(ctx, input.msg.GasLimit), input)
+		if err := predecessorReplayError(candidate, replayErr); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
 	}
-
-	return &types.QueryTraceTxResponse{
-		Data: resultData,
-	}, nil
+	input, err := legacyCandidate(req.Msg, len(req.Predecessors), signer, cfg)
+	if err != nil {
+		return nil, err
+	}
+	result, _, err := k.traceCandidate(ctx, input, req.TraceConfig)
+	if err != nil {
+		return nil, err
+	}
+	return &types.QueryTraceTxResponse{Data: result}, nil
 }
 
-// TraceBlock configures a new tracer according to the provided configuration, and
-// executes the given message in the provided environment for all the transactions in the queried block.
-// The return value will be tracer dependent.
+// TraceBlock simulates a list of EVM messages without SDK delivery. Use the
+// debug_traceBlock RPCs for historical blocks containing Cosmos transactions.
 func (k Keeper) TraceBlock(c context.Context, req *types.QueryTraceBlockRequest) (_ *types.QueryTraceBlockResponse, err error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "empty request")
@@ -810,57 +850,32 @@ func (k Keeper) TraceBlock(c context.Context, req *types.QueryTraceBlockRequest)
 		return nil, status.Errorf(codes.InvalidArgument, "output limit cannot be negative, got %d", req.TraceConfig.Limit)
 	}
 
-	// get the context of block beginning
-	contextHeight := req.BlockNumber
-	if contextHeight < 1 {
-		// In Ethereum, the genesis block height is 0, but in CometBFT, the genesis block height is 1.
-		// So here we set the minimum requested height to 1.
-		contextHeight = 1
-	}
-
-	ctx = ctx.WithBlockHeight(contextHeight)
-	ctx = ctx.WithBlockTime(req.BlockTime)
-	ctx = ctx.WithHeaderHash(common.Hex2Bytes(req.BlockHash))
-
-	// to get the base fee we only need the block max gas in the consensus params
-	ctx = ctx.WithConsensusParams(tmproto.ConsensusParams{
-		Block: &tmproto.BlockParams{MaxGas: req.BlockMaxGas},
-	})
-
-	cfg, err := k.EVMConfig(ctx, GetProposerAddress(ctx, req.ProposerAddress))
+	ctx, cfg, signer, err := k.legacyTraceBlock(ctx, req.BlockNumber, req.BlockTime, req.BlockHash, req.BlockMaxGas, req.ProposerAddress)
 	if err != nil {
-		return nil, status.Error(codes.Internal, "failed to load evm config")
+		return nil, err
 	}
+	results := make([]types.TxTraceResult, len(req.Txs))
 
-	// compute and use base fee of height that is being traced
-	baseFee := k.feeMarketWrapper.CalculateBaseFee(ctx)
-	if baseFee != nil {
-		cfg.BaseFee = baseFee
-	}
-
-	signer := ethtypes.MakeSigner(types.GetEthChainConfig(), big.NewInt(ctx.BlockHeight()), uint64(ctx.BlockTime().Unix())) //#nosec G115 -- int overflow is not a concern here
-	txsLength := len(req.Txs)
-	results := make([]*types.TxTraceResult, 0, txsLength)
-
-	txConfig := statedb.NewEmptyTxConfig()
-
+	var blocked string
 	for i, tx := range req.Txs {
-		result := types.TxTraceResult{}
-		ethTx := tx.AsTransaction()
-		txConfig.TxHash = ethTx.Hash()
-		txConfig.TxIndex = uint(i)
-		traceResult, err := k.traceTx(ctx, signer, ethTx, traceTxConfig{
-			evmConfig:   cfg,
-			txConfig:    txConfig,
-			traceConfig: req.TraceConfig,
-			commit:      true,
-		})
-		if err != nil {
-			result.Error = err.Error()
-		} else {
-			result.Result = traceResult
+		if blocked != "" {
+			results[i].Error = blocked
+			continue
 		}
-		results = append(results, &result)
+		input, err := legacyCandidate(tx, i, signer, cfg)
+		var complete bool
+		if err == nil {
+			var raw json.RawMessage
+			raw, complete, err = k.traceCandidate(ctx, input, req.TraceConfig)
+			if err == nil {
+				results[i].Result = raw
+				continue
+			}
+		}
+		results[i].Error = err.Error()
+		if !complete {
+			blocked = fmt.Sprintf("cannot trace after predecessor replay failed at index %d: %s", i, err)
+		}
 	}
 
 	resultData, err := json.Marshal(results)
@@ -892,15 +907,7 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 		return nil, status.Errorf(codes.InvalidArgument, "output limit cannot be negative, got %d", req.TraceConfig.Limit)
 	}
 
-	// get the context of block beginning
-	requestedHeight := req.BlockNumber
-	if requestedHeight < 1 {
-		// In Ethereum, the genesis block height is 0, but in CometBFT, the genesis block height is 1.
-		// So here we set the minimum requested height to 1.
-		requestedHeight = 1
-	}
-
-	// the caller sets the `ctx.BlockHeight()` to be `requestedHeight - 1`, so we can get the context of block beginning
+	requestedHeight := max(req.BlockNumber, 1)
 	if requestedHeight > ctx.BlockHeight()+1 {
 		return nil, status.Errorf(codes.FailedPrecondition, "requested height [%d] must be less than or equal to current height [%d]", requestedHeight, ctx.BlockHeight())
 	}
@@ -914,186 +921,67 @@ func (k Keeper) TraceCall(c context.Context, req *types.QueryTraceCallRequest) (
 		return nil, status.Errorf(codes.Internal, "failed to load evm config: %s", err.Error())
 	}
 
-	// compute and use base fee of the height that is being traced
-	baseFee := k.feeMarketWrapper.CalculateBaseFee(ctx)
-	if baseFee != nil {
-		cfg.BaseFee = baseFee
-	}
-
-	// Get empty tx config
-	txConfig := statedb.NewEmptyTxConfig()
-
-	// Get transaction msg from args
-	var args types.TransactionArgs
-	err = json.Unmarshal(req.Args, &args)
+	args, overrides, err := decodeCall(req.Args, req.Overrides)
 	if err != nil {
 		return nil, err
 	}
-	nonce := k.GetNonce(ctx, args.GetFrom())
-	args.Nonce = (*hexutil.Uint64)(&nonce)
-	// Fill in default values for missing transaction fields (gas, gasPrice, value, etc.)
-	if err := args.CallDefaults(req.GasCap, baseFee, types.GetEthChainConfig().ChainID); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	msg := args.ToMessage(baseFee, true, true)
 
-	// Get state overrides
-	var overrides *rpctypes.StateOverride
-	if len(req.Overrides) > 0 {
-		overrides = new(rpctypes.StateOverride)
-		if err = json.Unmarshal(req.Overrides, overrides); err != nil {
-			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("invalid state overrides format: %s", err.Error()))
-		}
-	}
-
-	// trace call
-	result, err := k.traceTxWithMsg(ctx, msg, traceTxConfig{
-		evmConfig:      cfg,
-		txConfig:       txConfig,
-		traceConfig:    req.GetTraceConfig(),
-		stateOverrides: overrides,
-	})
+	msg, err := k.prepareCallMessage(ctx, &args, cfg, req.GasCap, overrides)
 	if err != nil {
-		// error will be returned with detail status from traceTx
-		return nil, err
+		return nil, rpctypes.QueryErrorWithStatus(c, codes.InvalidArgument, err)
 	}
-
-	resultData, err := json.Marshal(result)
+	input := callCandidate(vmtracer.ModeTraceCall, args, msg, cfg, overrides)
+	result, _, err := k.traceCandidate(ctx, input, req.TraceConfig)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, rpctypes.QueryError(c, err)
 	}
-
-	return &types.QueryTraceCallResponse{
-		Data: resultData,
-	}, nil
+	return &types.QueryTraceCallResponse{Data: result}, nil
 }
 
-// traceTx do trace on one transaction, it returns a tuple: (traceResult, error).
-func (k *Keeper) traceTx(
-	ctx sdk.Context,
-	signer ethtypes.Signer,
-	tx *ethtypes.Transaction,
-	config traceTxConfig,
-) (_ *any, err error) {
-	ctx, span := ctx.StartSpan(tracer, "traceTx", trace.WithAttributes(
-		attribute.String("tx_hash", tx.Hash().Hex()),
-	))
-	defer func() { evmtrace.EndSpanErr(span, err) }()
-	msg, err := core.TransactionToMessage(tx, signer, config.evmConfig.BaseFee)
+// traceCandidate reports whether a legacy block query can continue even if the tracer failed.
+func (k *Keeper) traceCandidate(ctx sdk.Context, input txCandidateInput, config *types.TraceConfig) (_ json.RawMessage, complete bool, err error) {
+	prepared, err := k.prepareQueryTrace(ctx, input, config)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, false, err
 	}
-
-	return k.traceTxWithMsg(ctx, msg, config)
-}
-
-// traceTxWithMsg do trace on one Ethereum message, it returns a tuple: (traceResult, error).
-func (k *Keeper) traceTxWithMsg(
-	ctx sdk.Context,
-	msg *core.Message,
-	config traceTxConfig,
-) (_ *any, err error) {
-	txConfig := config.txConfig
-	traceConfig := config.traceConfig
-	if traceConfig == nil {
-		traceConfig = &types.TraceConfig{}
-	}
-
-	ctx, span := ctx.StartSpan(tracer, "traceTxWithMsg", trace.WithAttributes(
-		attribute.String("tx_hash", txConfig.TxHash.Hex()),
-		attribute.Int("tx_index", int(txConfig.TxIndex)), //nolint:gosec // G115
-		attribute.String("from", msg.From.Hex()),
-	))
-	defer func() { evmtrace.EndSpanErr(span, err) }()
-	// Assemble the structured logger or the JavaScript tracer
-	var (
-		tracer           *tracers.Tracer
-		chainOverrides   *ethparams.ChainConfig
-		jsonTracerConfig json.RawMessage
-		timeout          = defaultTraceTimeout
-	)
-
-	if traceConfig.TracerJsonConfig != "" {
-		// ignore error. default to no traceConfig
-		_ = json.Unmarshal([]byte(traceConfig.TracerJsonConfig), &jsonTracerConfig)
-	}
-
-	if traceConfig.Overrides != nil {
-		chainOverrides = traceConfig.Overrides.EthereumConfig(types.GetEthChainConfig().ChainID)
-	}
-
-	logConfig := logger.Config{
-		EnableMemory:     traceConfig.EnableMemory,
-		DisableStorage:   traceConfig.DisableStorage,
-		DisableStack:     traceConfig.DisableStack,
-		EnableReturnData: traceConfig.EnableReturnData,
-		Limit:            int(traceConfig.Limit),
-		Overrides:        chainOverrides,
-	}
-
-	sLogger := logger.NewStructLogger(&logConfig)
-	tracer = &tracers.Tracer{
-		Hooks:     sLogger.Hooks(),
-		GetResult: sLogger.GetResult,
-		Stop:      sLogger.Stop,
-	}
-
-	tCtx := &tracers.Context{
-		BlockHash: common.BytesToHash(ctx.HeaderHash()),
-		TxIndex:   int(txConfig.TxIndex), //#nosec G115 -- int overflow is not a concern here
-		TxHash:    txConfig.TxHash,
-	}
-
-	// Define a meaningful timeout of a single transaction trace. The timeout is
-	// parsed and validated before any caller-supplied tracer is constructed.
-	// Note that the deadline itself is only installed after construction.
-	if traceConfig.Timeout != "" {
-		if timeout, err = time.ParseDuration(traceConfig.Timeout); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "timeout value: %s", err.Error())
-		}
-		if timeout <= 0 {
-			return nil, status.Errorf(codes.InvalidArgument, "timeout must be positive, got %s", timeout)
-		}
-	}
-
-	if traceConfig.Tracer != "" {
-		var cfg json.RawMessage
-		if traceConfig.TracerJsonConfig != "" {
-			cfg = json.RawMessage(traceConfig.TracerJsonConfig)
-		}
-		if tracer, err = tracers.DefaultDirectory.New(traceConfig.Tracer, tCtx, cfg,
-			types.GetEthChainConfig()); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-	}
-
-	// Handle timeouts and RPC cancellations
-	deadlineCtx, cancel := context.WithTimeout(ctx.Context(), timeout)
-	defer cancel()
-
-	go func() {
-		<-deadlineCtx.Done()
-		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
-			tracer.Stop(errors.New("execution timeout"))
-		}
-	}()
-
-	// Build EVM execution context
-	ctx = buildTraceCtx(ctx, msg.GasLimit)
-	ctx, tracingHooks := k.prepareTracingWithBase(ctx, *msg, txConfig, config.commit, tracer.Hooks)
-	stateDB := statedb.New(ctx, k, txConfig)
-	_, err = k.ApplyMessageWithConfig(ctx, stateDB, *msg, tracingHooks, config.commit, false, config.evmConfig, txConfig, false, config.stateOverrides)
+	defer func() { prepared.close(err) }()
+	input.tracer = prepared.deferred.hooks
+	result, err := k.runTxCandidate(prepared.ctx, input)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		if input.isSimulation() {
+			return nil, false, simulationQueryError(ctx, result, err)
+		}
+		return nil, predecessorReplayError(result, err) == nil, status.Error(codes.Internal, err.Error())
 	}
-
-	var result interface{}
-	result, err = tracer.GetResult()
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+	finalState := result.traceState
+	if !input.isSimulation() {
+		finalState = statedb.New(prepared.ctx, k, input.txConfig)
+	} else if msg := input.msg; input.hasGasPrice() && result.response.GasUsed < msg.GasLimit {
+		// Return unused fees only after hooks settle, in the same disposable
+		// state the tracer reads. Journal-only calls never flush to the SDK.
+		unused := msg.GasLimit - result.response.GasUsed
+		if k.HasHooks() {
+			if err := k.RefundGas(finalState.GetContext(), msg, unused, types.GetEVMCoinDenom()); err != nil {
+				return nil, false, err
+			}
+		} else {
+			refund, err := utils.Uint256FromBigInt(gasRefundAmount(unused, msg.GasPrice))
+			if err != nil {
+				return nil, false, err
+			}
+			// Only regular collection credited the module account up front.
+			if !k.virtualFeeCollection {
+				collector := common.BytesToAddress(k.accountKeeper.GetModuleAddress(authtypes.FeeCollectorName))
+				if finalState.GetBalance(collector).Lt(refund) {
+					return nil, false, fmt.Errorf("fee collector cannot refund unused gas: %w", core.ErrInsufficientFunds)
+				}
+				finalState.SubBalance(collector, refund, tracing.BalanceChangeTransfer)
+			}
+			finalState.AddBalance(msg.From, refund, tracing.BalanceIncreaseGasReturn)
+		}
 	}
-
-	return &result, nil
+	traceResult, err := prepared.result(result, finalState)
+	return traceResult, true, err
 }
 
 // BaseFee implements the Query/BaseFee gRPC method

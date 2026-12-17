@@ -6,6 +6,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
 
+	"github.com/cosmos/evm/x/vm/store/overrides"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 )
 
@@ -19,6 +20,48 @@ func (s *StateDB) AttachTracerManager(manager *vmtracer.Manager) {
 	s.ctx = vmtracer.WithManager(s.ctx, manager)
 	if s.writeCache != nil {
 		s.cacheCtx = vmtracer.WithManager(s.cacheCtx, manager)
+	}
+}
+
+// DetachTracerManager ends execution observations before trace-only settlement.
+func (s *StateDB) DetachTracerManager() {
+	s.ctx = vmtracer.WithoutManager(s.ctx)
+	if s.writeCache != nil {
+		s.cacheCtx = vmtracer.WithoutManager(s.cacheCtx)
+	}
+}
+
+// PrepareTraceResult reads surviving native writes without publishing the cache.
+// Only fields explicitly written by the journal take precedence over the cache.
+func (s *StateDB) PrepareTraceResult() {
+	if s.writeCache == nil {
+		return
+	}
+	s.ctx = s.ctx.WithMultiStore(s.cacheCtx.MultiStore())
+	writes := s.journal.accountWrites()
+	for addr, obj := range s.stateObjects {
+		if s.journal.dirties[addr] == 0 && obj.overrideStorage == nil {
+			delete(s.stateObjects, addr)
+			continue
+		}
+		clear(obj.originStorage)
+		if obj.selfDestructed {
+			continue
+		}
+		account := s.keeper.GetAccount(s.ctx, addr)
+		if account == nil {
+			continue
+		}
+		fields := writes[addr]
+		if fields&overrides.TrackBalance == 0 {
+			obj.account.Balance = account.Balance
+		}
+		if fields&overrides.TrackNonce == 0 {
+			obj.account.Nonce = account.Nonce
+		}
+		if fields&overrides.TrackCode == 0 {
+			obj.account.CodeHash, obj.code = account.CodeHash, nil
+		}
 	}
 }
 

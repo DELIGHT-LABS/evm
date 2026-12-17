@@ -148,15 +148,17 @@ func (k Keeper) OnRecvPacket(
 		}
 
 		// For now the only case we are interested in adding telemetry is a successful conversion.
-		telemetry.IncrCounterWithLabels(
-			[]string{types.ModuleName, "ibc", "on_recv", "total"},
-			1,
-			[]metrics.Label{
-				telemetry.NewLabel("denom", coin.Denom),
-				telemetry.NewLabel("source_channel", packet.SourceChannel),
-				telemetry.NewLabel("source_port", packet.SourcePort),
-			},
-		)
+		if !ctx.IsReplay() {
+			telemetry.IncrCounterWithLabels(
+				[]string{types.ModuleName, "ibc", "on_recv", "total"},
+				1,
+				[]metrics.Label{
+					telemetry.NewLabel("denom", coin.Denom),
+					telemetry.NewLabel("source_channel", packet.SourceChannel),
+					telemetry.NewLabel("source_port", packet.SourcePort),
+				},
+			)
+		}
 	}
 
 	return ack
@@ -252,6 +254,9 @@ func (k Keeper) ConvertCoinToERC20FromPacket(ctx sdk.Context, data transfertypes
 		if err != nil {
 			// We want to record only the failed attempt to reconvert the coins during IBC.
 			defer func() {
+				if ctx.IsReplay() {
+					return
+				}
 				telemetry.IncrCounter(1, types.ModuleName, "ibc", "error", "total")
 			}()
 			ctx.EventManager().EmitEvents(

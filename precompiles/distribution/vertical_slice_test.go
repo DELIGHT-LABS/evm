@@ -52,7 +52,7 @@ func TestDistributionQueryRegisteredErrorUsesConcreteSelector(t *testing.T) {
 		p := testDistributionPrecompile(&distributionQueryServerStub{err: returned}, nil)
 		_, err := p.ValidatorOutstandingRewards(distributionTestContext(), nil, &method, []interface{}{validator})
 		require.Error(t, err)
-		revertData := err.(cmn.RevertDataCarrier).RevertData()
+		revertData := err.(vmtypes.RevertDataCarrier).RevertData()
 		selector := revertData[:4]
 		require.Equal(t, distributionErrorSelector(SolidityErrDistributionNoValidatorExists), revertData)
 		require.NotEqual(t, distributionErrorSelector(cmn.SolidityErrQueryFailed), selector)
@@ -73,7 +73,7 @@ func TestDistributionMsgRegisteredErrorUsesConcreteSelector(t *testing.T) {
 		p := testDistributionPrecompile(nil, &distributionMsgServerStub{err: returned})
 		_, err := p.SetWithdrawAddress(distributionTestContext(), contract, nil, &method, []interface{}{caller, withdrawer})
 		require.Error(t, err)
-		revertData := err.(cmn.RevertDataCarrier).RevertData()
+		revertData := err.(vmtypes.RevertDataCarrier).RevertData()
 		selector := revertData[:4]
 		require.Equal(t, distributionErrorSelector(SolidityErrDistributionSetWithdrawAddressDisabled), revertData)
 		require.NotEqual(t, distributionErrorSelector(cmn.SolidityErrMsgServerFailed), selector)
@@ -131,7 +131,7 @@ func TestDistributionUnmappedCallSitesPreserveRevertWithoutWarning(t *testing.T)
 				result, err := tc.call(ctx)
 				require.Nil(t, result)
 				require.Error(t, err)
-				require.Equal(t, expected.(cmn.RevertDataCarrier).RevertData(), err.(cmn.RevertDataCarrier).RevertData())
+				require.Equal(t, expected.(vmtypes.RevertDataCarrier).RevertData(), err.(vmtypes.RevertDataCarrier).RevertData())
 				require.Empty(t, output.String(), "unmapped warnings were intentionally removed")
 			})
 		}

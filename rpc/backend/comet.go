@@ -32,7 +32,7 @@ func (b *Backend) CometBlockByNumber(ctx context.Context, blockNum rpctypes.Bloc
 		return nil, err
 	}
 
-	if resBlock.Block == nil {
+	if resBlock == nil || resBlock.Block == nil {
 		b.Logger.Debug("CometBlockByNumber block not found", "height", height)
 		return nil, nil
 	}

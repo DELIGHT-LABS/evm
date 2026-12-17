@@ -56,7 +56,7 @@ func TestGovMsgRegisteredErrorUsesConcreteSelector(t *testing.T) {
 		p := testGovPrecompile(&govMsgServerStub{err: returned}, nil)
 		_, err := p.Vote(govTestContext(), contract, nil, &method, args)
 		require.Error(t, err)
-		revertData := err.(cmn.RevertDataCarrier).RevertData()
+		revertData := err.(vmtypes.RevertDataCarrier).RevertData()
 		selector := revertData[:4]
 		require.Equal(t, govErrorSelector(SolidityErrGovInvalidVote), revertData)
 		require.NotEqual(t, govErrorSelector(cmn.SolidityErrMsgServerFailed), selector)
@@ -70,7 +70,7 @@ func TestGovUnlistedQueryGRPCStatusRemainsQueryFailed(t *testing.T) {
 		p := testGovPrecompile(nil, &govQueryServerStub{err: status.Error(codes.NotFound, message)})
 		_, err := p.GetProposal(govTestContext(), &method, nil, []interface{}{uint64(1)})
 		require.Error(t, err)
-		selector := err.(cmn.RevertDataCarrier).RevertData()[:4]
+		selector := err.(vmtypes.RevertDataCarrier).RevertData()[:4]
 		require.Equal(t, govErrorSelector(cmn.SolidityErrQueryFailed), selector)
 		require.NotEqual(t, govErrorSelector(SolidityErrGovInvalidProposal), selector)
 		require.NotEqual(t, govErrorSelector(cmn.SolidityErrUnmappedCosmosError), selector)

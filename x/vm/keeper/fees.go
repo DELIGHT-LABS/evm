@@ -87,6 +87,13 @@ func VerifyFee(
 	baseFee *big.Int,
 	homestead, istanbul, shanghai, isCheckTx bool,
 ) (sdk.Coins, error) {
+	return VerifyFeeWithPreExecutionGas(ethTx, denom, baseFee, homestead, istanbul, shanghai, isCheckTx, 0)
+}
+
+// VerifyFeeWithPreExecutionGas also checks application costs in every ante mode.
+func VerifyFeeWithPreExecutionGas(ethTx *ethtypes.Transaction, denom string, baseFee *big.Int,
+	homestead, istanbul, shanghai, isCheckTx bool, preGas uint64,
+) (sdk.Coins, error) {
 	isContractCreation := ethTx.To() == nil
 
 	gasLimit := ethTx.Gas()
@@ -113,6 +120,11 @@ func VerifyFee(
 			errortypes.ErrOutOfGas,
 			"gas limit too low: %d (gas limit) < %d (intrinsic gas)", gasLimit, intrinsicGas,
 		)
+	}
+
+	if preGas != 0 && !hasUpfrontGasBudget(gasLimit, intrinsicGas, preGas) {
+		return nil, errorsmod.Wrapf(errortypes.ErrOutOfGas,
+			"gas limit %d cannot cover intrinsic gas %d and pre-execution gas %d", gasLimit, intrinsicGas, preGas)
 	}
 
 	if baseFee != nil && ethTx.GasFeeCap().Cmp(baseFee) < 0 {
