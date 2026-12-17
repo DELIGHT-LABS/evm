@@ -24,6 +24,8 @@ func (t *testExecutionTracer) Hooks() *tracing.Hooks {
 	return t.hooks
 }
 
+func (*testExecutionTracer) TakeExecutionGas() uint64 { return 0 }
+
 func TestPrepareTracingInstallsSessionTracerWithoutApplicationFactories(t *testing.T) {
 	k := Keeper{}
 	ctx := sdk.Context{}.WithContext(context.Background())
@@ -52,7 +54,7 @@ func TestPrepareTracingInstallsApplicationFactories(t *testing.T) {
 	txConfig := statedb.NewTxConfig(common.HexToHash("0x1"), 7)
 	calls := 0
 
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		manager, ok := vmtracer.FromContext(factoryCtx)
 		require.True(t, ok)
 		require.NotNil(t, manager)
@@ -86,7 +88,7 @@ func TestPrepareTracingWithBasePreservesDispatchOrder(t *testing.T) {
 			},
 		}
 	}
-	k.SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		return ctx, &testExecutionTracer{hooks: newHooks("global")}
 	})
 	ctx, hooks := k.prepareTracing(ctx, txCandidateInput{tracer: newHooks("base")}, false)

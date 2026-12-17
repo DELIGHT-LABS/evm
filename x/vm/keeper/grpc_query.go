@@ -456,6 +456,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	}
 
 	hasHooks := k.HasHooks()
+	var sawTracerGas bool
 	var lastCandidate *txCandidateResult
 	// NOTE: the errors from the executable below should be consistent with go-ethereum,
 	// so we don't wrap them with the gRPC status code
@@ -478,6 +479,9 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 			input.internalEstimate = true
 		}
 		candidate, candidateErr := k.runTxCandidate(tmpCtx, input)
+		if candidate != nil && (candidate.tracerGas != 0 || candidate.tracerBudgetExceeded) {
+			sawTracerGas = true
+		}
 		if candidateErr != nil {
 			if types.IsEstimateGasBudgetError(candidateErr) {
 				return true, nil, nil // Execution was limited by this gas candidate.
@@ -513,7 +517,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 				return nil, err
 			}
 			if !failed {
-				if !hasHooks {
+				if !hasHooks && !sawTracerGas {
 					return &types.EstimateGasResponse{Gas: ethparams.TxGas}, nil
 				}
 				hi = ethparams.TxGas
@@ -546,8 +550,8 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 		// with gasLimit set to the first execution's usedGas + gasRefund. Explicitly
 		// check that gas amount and use as a limit for the binary search.
 		optimisticUsed := result.MaxUsedGas
-		if hasHooks && lastCandidate != nil {
-			combinedRaw, carry := bits.Add64(lastCandidate.rawEVMGas, lastCandidate.hookGas, 0)
+		if lastCandidate != nil && (hasHooks || lastCandidate.tracerGas != 0) {
+			combinedRaw, carry := bits.Add64(lastCandidate.rawEVMGas, lastCandidate.tracerGas+lastCandidate.hookGas, 0)
 			if carry != 0 {
 				return nil, fmt.Errorf("%w: raw EVM and hook gas", types.ErrGasOverflow)
 			}
@@ -572,7 +576,7 @@ func (k Keeper) EstimateGasInternal(c context.Context, req *types.EthCallRequest
 	if err != nil {
 		return nil, err
 	}
-	if hasHooks || (fromType == types.RPC && k.simulationPreValidator != nil) {
+	if hasHooks || sawTracerGas || (fromType == types.RPC && k.simulationPreValidator != nil) {
 		failed, _, err := executable(hi)
 		if err != nil {
 			return nil, err

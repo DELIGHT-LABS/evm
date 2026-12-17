@@ -146,7 +146,7 @@ func TestHistoricalPolicyTrace(t *testing.T) {
 	var endings []error
 	var hookGas uint64
 	keeper.SetHooks(policyTestHooks{keeper: keeper, failure: &failure, override: &hookFailure, firstFailure: &firstHookFailure, target: target, gas: &hookGas})
-	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		infos = append(infos, info)
 		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 		return ctx, &finalizingTrace{Collector: tr.(vmglobal.Collector), failure: failure, end: func(err error) { endings = append(endings, err) }, start: func(ctx *tracing.VMContext) {
@@ -724,7 +724,7 @@ func TestDeliveryWithoutHooksClassifiesDomainFailures(t *testing.T) {
 	tx, err := ethtypes.SignNewTx(key, signer, &ethtypes.LegacyTx{To: &target, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0)})
 	require.NoError(t, err)
 	var failure error
-	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 		return ctx, &finalizingTrace{Collector: tr.(vmglobal.Collector), failure: failure}
 	})
@@ -789,7 +789,7 @@ func TestUnmarkedDomainCauseIsFailedOutcome(t *testing.T) {
 	tx, err := ethtypes.SignNewTx(key, signer, &ethtypes.LegacyTx{To: &target, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0)})
 	require.NoError(t, err)
 
-	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 		return ctx, &finalizingTrace{Collector: tr.(vmglobal.Collector), failure: unmarkedDomainError{}}
 	})
@@ -823,7 +823,7 @@ func TestUnmarkedDomainCauseTraceMatchesDelivery(t *testing.T) {
 	require.NoError(t, err)
 	var failure error
 	var infos []vmtracer.ExecutionInfo
-	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		infos = append(infos, info)
 		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 		return ctx, &finalizingTrace{Collector: tr.(vmglobal.Collector), failure: failure}

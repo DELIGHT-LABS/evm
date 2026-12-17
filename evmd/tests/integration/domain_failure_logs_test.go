@@ -52,7 +52,7 @@ func TestDomainFailurePreservesAuthorizationRefund(t *testing.T) {
 			const hookGas = 1_000
 			switch denial {
 			case "tracer":
-				keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+				keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 					ctx, raw := vmglobal.TxTraceFactory(ctx, info)
 					return ctx, &finalizingTrace{
 						Collector: raw.(vmglobal.Collector),
@@ -163,7 +163,7 @@ func TestDomainFailureDiscardsEVMLogs(t *testing.T) {
 					actualCtx = actualCtx.WithGasMeter(storetypes.NewGasMeter(200000))
 					var ends []error
 					var collector vmglobal.Collector
-					factory := func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+					factory := func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 						ctx, raw := vmglobal.TxTraceFactory(ctx, info)
 						collector = raw.(vmglobal.Collector)
 						return ctx, &finalizingTrace{

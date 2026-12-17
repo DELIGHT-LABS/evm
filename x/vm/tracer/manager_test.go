@@ -31,6 +31,50 @@ func newTestTracer(hooks *tracing.Hooks) *testTracer {
 	return &testTracer{hooks: hooks}
 }
 
+type meteredTracer struct {
+	testTracer
+	pending uint64
+}
+
+func (t *meteredTracer) TakeExecutionGas() uint64 {
+	gas := t.pending
+	t.pending = 0
+	return gas
+}
+
+func TestCollectExecutionGas(t *testing.T) {
+	m := New(nil)
+	first, second := &meteredTracer{pending: 3}, &meteredTracer{pending: 7}
+	m.InstallGlobal(first)
+	remove := m.InstallGlobal(second)
+	used, exceeded := m.CollectExecutionGas(10)
+	require.EqualValues(t, 10, used)
+	require.False(t, exceeded)
+	require.Zero(t, first.pending)
+	require.Zero(t, second.pending)
+
+	first.pending, second.pending = 1, ^uint64(0)
+	last := &meteredTracer{pending: 1}
+	m.InstallGlobal(last)
+	used, exceeded = m.CollectExecutionGas(^uint64(0))
+	require.True(t, exceeded)
+	require.Equal(t, ^uint64(0), used)
+	require.Zero(t, second.pending)
+	require.Zero(t, last.pending)
+	remove()
+	second.pending = 1
+	used, exceeded = m.CollectExecutionGas(0)
+	require.Zero(t, used)
+	require.False(t, exceeded)
+}
+
+func TestSessionRejectsGlobalTracer(t *testing.T) {
+	m := New(nil)
+	_, err := m.InstallSession(FromHooks(&tracing.Hooks{}))
+	require.ErrorContains(t, err, "session cannot install a global tracer")
+	require.NoError(t, m.ExecutionError())
+}
+
 func TestManagerDispatchesScopesAndUninstalls(t *testing.T) {
 	var calls []string
 	base := &tracing.Hooks{
@@ -41,7 +85,7 @@ func TestManagerDispatchesScopesAndUninstalls(t *testing.T) {
 	manager := New(base)
 	dispatcher := manager.Hooks()
 
-	uninstallGlobal := manager.InstallGlobal(newTestTracer(&tracing.Hooks{
+	uninstallGlobal := manager.InstallGlobal(FromHooks(&tracing.Hooks{
 		OnEnter: func(_ int, _ byte, _, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
 			calls = append(calls, "global")
 		},

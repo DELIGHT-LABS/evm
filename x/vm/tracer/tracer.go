@@ -91,7 +91,7 @@ type CallStatus struct {
 // Journal is the execution journal owned by a global collector. Session readers
 // reference it instead of collecting a second copy or allocating new IDs.
 type Journal interface {
-	Tracer
+	GlobalTracer
 	Observations() []Observation
 	CurrentCall() (Observation, bool)
 	LastObservationID() uint64
@@ -103,7 +103,7 @@ type Journal interface {
 
 	// FinalizeExecution checks the root execution after OnTxEnd, before commit
 	// and post-transaction hooks. The receipt contains only provisional GasUsed.
-	// Gas consumed here is not added to transaction GasUsed. Limit checks to
-	// the in-memory journal; use metered hooks for chargeable work.
+	// SDK gas is not automatically charged. Use TakeExecutionGas or a metered
+	// hook for chargeable work, never both for the same work.
 	FinalizeExecution(ctx sdk.Context, receipt *ethtypes.Receipt, vmErr error) error
 }

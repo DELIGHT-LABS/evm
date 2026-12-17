@@ -3369,7 +3369,7 @@ func (s *KeeperTestSuite) TestEthCallInstallsApplicationTracer() {
 
 	evmKeeper := s.Network.App.GetEVMKeeper()
 	var collector vmglobaltracer.Collector
-	evmKeeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	evmKeeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		s.Require().False(execution.Commit)
 		_, ok := vmtracer.FromContext(ctx)
 		s.Require().True(ok)

@@ -11,7 +11,6 @@ import (
 	"github.com/cosmos/evm/x/vm/keeper"
 	"github.com/cosmos/evm/x/vm/statedb"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
-	vmsession "github.com/cosmos/evm/x/vm/tracer/session"
 
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -268,12 +267,12 @@ func (s *KeeperTestSuite) TestObserverScopedViewIsolatesNativeWrites() {
 	setup.SetCode(target, common.FromHex("0x36601357600960005560006000a060006000fd5b60005460005260206000f3"), tracing.CodeChangeUnspecified)
 	s.Require().NoError(setup.Commit())
 	var reads []common.Hash
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		if !info.Commit {
 			return factoryCtx, nil
 		}
 		var live *statedb.StateDB
-		return factoryCtx, vmsession.New(&tracing.Hooks{
+		return factoryCtx, vmtracer.FromHooks(&tracing.Hooks{
 			OnTxStart: func(env *tracing.VMContext, _ *ethtypes.Transaction, _ common.Address) {
 				live = env.StateDB.(*statedb.StateDB)
 			},

@@ -242,7 +242,7 @@ func TestSimulationPrecompileMoveAtTxStart(t *testing.T) {
 	data := hexutil.Bytes{0x42}
 	var got hexutil.Bytes
 	var viewErr error
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		if info.Mode != vmtracer.ModeCall {
 			return ctx, nil
 		}
@@ -606,7 +606,7 @@ func TestSimulationPreExecution(t *testing.T) {
 	args := vmtypes.TransactionArgs{From: &sender, To: &f.target, Gas: &gas, GasPrice: (*hexutil.Big)(big.NewInt(2))}
 	const cost = 10_000
 	var execution vmtracer.ExecutionInfo
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		execution = info
 		return ctx, nil
 	})
@@ -644,6 +644,99 @@ func TestSimulationPreExecution(t *testing.T) {
 	require.NoError(t, f.client.Call(&output, "eth_call", args, f.height, overrides))
 	require.Zero(t, f.keeper.GetNonce(f.ctx, sender))
 	require.True(t, f.keeper.GetBalance(f.ctx, sender).IsZero())
+}
+
+func TestSimulationTracerGas(t *testing.T) {
+	for _, hookGas := range []uint64{0, 2_000} {
+		t.Run(fmt.Sprintf("hookGas=%d", hookGas), func(t *testing.T) {
+			f := newCallRPCFixture(t)
+			const cost = 4_000
+			f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+				ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+				return ctx, &meteredTrace{finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector)}, pending: cost}
+			})
+			if hookGas != 0 {
+				f.keeper.SetHooks(deliveryPostHook(func(ctx sdk.Context, _ *ethtypes.Receipt) error {
+					ctx.GasMeter().ConsumeGas(hookGas, "post-processing")
+					return nil
+				}))
+			}
+			to := common.HexToAddress("0x5678")
+			args := vmtypes.TransactionArgs{To: &to}
+			var estimate hexutil.Uint64
+			require.NoError(t, f.client.Call(&estimate, "eth_estimateGas", args, f.height))
+			require.EqualValues(t, params.TxGas+cost+hookGas, estimate)
+			for _, gas := range []hexutil.Uint64{estimate, estimate - 1} {
+				args.Gas = &gas
+				var output hexutil.Bytes
+				err := f.client.Call(&output, "eth_call", args, f.height)
+				var call struct {
+					GasUsed hexutil.Uint64
+					Error   string
+				}
+				require.NoError(t, f.client.Call(&call, "debug_traceCall", args, f.height, map[string]any{"tracer": "callTracer"}))
+				require.Equal(t, gas, call.GasUsed)
+				if gas == estimate {
+					require.NoError(t, err)
+					require.Empty(t, call.Error)
+				} else {
+					require.ErrorContains(t, err, vm.ErrOutOfGas.Error())
+					require.Equal(t, vm.ErrOutOfGas.Error(), call.Error)
+				}
+			}
+		})
+	}
+}
+
+func TestSimulationTracerGasPreservesDomainRejectionAfterInvalid(t *testing.T) {
+	f := newCallRPCFixture(t)
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		return ctx, &meteredTrace{
+			finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector), failure: traceDenial{}},
+			pending:         1,
+		}
+	})
+	target := common.HexToAddress("0x5678")
+	code := hexutil.Bytes{byte(vm.INVALID)}
+	overrides := rpctypes.StateOverride{target: {Code: &code}}
+	for _, method := range []string{"eth_call", "eth_estimateGas"} {
+		var out hexutil.Bytes
+		err := f.client.Call(&out, method, vmtypes.TransactionArgs{To: &target}, f.height, overrides)
+		var revert rpc.DataError
+		require.ErrorAs(t, err, &revert, method)
+		require.NotContains(t, err.Error(), "gas required exceeds allowance", method)
+		require.Equal(t, "0xdead", revert.ErrorData(), method)
+	}
+}
+
+func TestEstimateRechecksAfterTracerExhaustsZeroBudget(t *testing.T) {
+	nw := network.NewUnitTestNetwork(createNetworkApp)
+	keeper := nw.App.GetEVMKeeper()
+	require.False(t, keeper.HasHooks())
+	const candidate = params.TxGas + 1
+	var probes int
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		reporter := &meteredTrace{finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector)}}
+		switch info.Message.GasLimit {
+		case params.TxGas:
+			// No remaining budget: the charged amount is zero despite OOG.
+			reporter.pending = 1
+		case candidate:
+			probes++
+			if probes > 1 {
+				reporter.pending = 2
+			}
+		}
+		return ctx, reporter
+	})
+	_, err := keeper.EstimateGas(nw.GetContext(), &vmtypes.EthCallRequest{
+		Args:   []byte(`{"to":"0x0000000000000000000000000000000000005678"}`),
+		GasCap: 100_000,
+	})
+	require.ErrorContains(t, err, "final gas probe for 21001 failed")
+	require.Equal(t, 2, probes)
 }
 
 func TestSimulationGasErrorStatus(t *testing.T) {
@@ -704,7 +797,7 @@ func TestPaidTraceCallRefundAfterFinalization(t *testing.T) {
 	f.keeper.DisableVirtualFeeCollectionForTest()
 	var journal vmglobal.Collector
 	var finalizedAt uint64
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 		journal = tr.(vmglobal.Collector)
 		return ctx, &finalizingTrace{Collector: journal, finalize: func(*ethtypes.Receipt, error) error {
@@ -1061,7 +1154,7 @@ func TestCallRPCMixedExecutionError(t *testing.T) {
 	f.keeper.SetSimulationPreValidator(func(sdk.Context, core.Message) (uint64, error) {
 		return 0, preErr
 	})
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
 		journal := raw.(vmglobal.Collector)
 		return ctx, &finalizingTrace{
@@ -1364,7 +1457,7 @@ func TestEstimateGasRPCPreservesExecutionOutcome(t *testing.T) {
 
 		var probedGas uint64
 		var evmErr error
-		keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+		keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 			probedGas = info.Message.GasLimit
 			ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 			return ctx, &finalizingTrace{
@@ -1395,7 +1488,7 @@ func TestEstimateGasRetriesMarkedObserverBudget(t *testing.T) {
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	args := vmtypes.TransactionArgs{From: &sender, To: &fixture.target}
 	budgetErr := vmtypes.NewEstimateGasBudgetError(fmt.Errorf("reader: %w", sdkerrors.ErrOutOfGas))
-	fixture.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	fixture.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 		var failure error
 		if info.Message.GasLimit < minGas {
@@ -1438,7 +1531,7 @@ func TestEstimatePreservesObserverFailureDuringGasValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCallRPCFixture(t)
 			var failure error
-			f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+			f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 				ctx, raw := vmglobal.TxTraceFactory(ctx, info)
 				journal := raw.(vmglobal.Collector)
 				return ctx, &finalizingTrace{
@@ -1481,7 +1574,7 @@ func TestEstimatePreservesObserverFailureDuringGasValidation(t *testing.T) {
 func TestPostHookPreservesInnerDomainRevert(t *testing.T) {
 	f := setupCallRPCFixture(t)
 	cause := rpctypes.NewTxRejectError(sdkerrors.ErrOutOfGas, common.FromHex("0xdeadbeef"))
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		if info.Message.From != f.target {
 			return ctx, nil
 		}

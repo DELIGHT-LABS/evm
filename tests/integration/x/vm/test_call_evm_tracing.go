@@ -110,12 +110,12 @@ func (s *KeeperTestSuite) TestQueryPathsProvideSessionTracerManager() {
 				var executions []vmtracer.ExecutionInfo
 				var starts, ends int
 				if withGlobal {
-					k.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+					k.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 						manager, ok := vmtracer.FromContext(ctx)
 						s.Require().True(ok)
 						managers = append(managers, manager)
 						executions = append(executions, info)
-						return ctx, vmsessiontracer.New(&tracing.Hooks{
+						return ctx, vmtracer.FromHooks(&tracing.Hooks{
 							OnTxStart: func(_ *tracing.VMContext, _ *ethtypes.Transaction, _ common.Address) { starts++ },
 							OnTxEnd:   func(_ *ethtypes.Receipt, _ error) { ends++ },
 						})
@@ -292,7 +292,7 @@ func (s *KeeperTestSuite) TestSameVMReentryPreservesSessionTracerForKeeperCalls(
 	var callTracer *tracers.Tracer
 	var manager *vmtracer.Manager
 	var factoryCalls, txStarts, txEnds int
-	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		manager, _ = vmtracer.FromContext(factoryCtx)
 		ct, err := tracers.DefaultDirectory.New("callTracer", &tracers.Context{}, nil, evmtypes.GetEthChainConfig())
@@ -307,7 +307,7 @@ func (s *KeeperTestSuite) TestSameVMReentryPreservesSessionTracerForKeeperCalls(
 			txEnds++
 			ct.OnTxEnd(receipt, err)
 		}
-		return factoryCtx, vmsessiontracer.New(&hooks)
+		return factoryCtx, vmtracer.FromHooks(&hooks)
 	})
 
 	tx, err := s.Factory.GenerateSignedEthTx(s.Keyring.GetPrivKey(0), evmtypes.EvmTxArgs{
@@ -432,7 +432,7 @@ func (s *KeeperTestSuite) TestCallEVMWithDataProvidesSessionTracerManager() {
 			if tc.staleManager {
 				oldManager = vmtracer.New(nil)
 				ctx = vmtracer.WithManager(ctx, oldManager)
-				evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+				evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 					factoryCalls++
 					return factoryCtx, nil
 				})
@@ -469,11 +469,11 @@ func (s *KeeperTestSuite) TestSequentialCallEVMWithDataStartsSeparateTracingLife
 	stateDB := statedb.New(ctx, evmKeeper, statedb.NewEmptyTxConfig())
 	var managers []*vmtracer.Manager
 	var txStarts, txEnds int
-	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		manager, ok := vmtracer.FromContext(factoryCtx)
 		s.Require().True(ok)
 		managers = append(managers, manager)
-		return factoryCtx, vmsessiontracer.New(&tracing.Hooks{
+		return factoryCtx, vmtracer.FromHooks(&tracing.Hooks{
 			OnTxStart: func(_ *tracing.VMContext, _ *ethtypes.Transaction, _ common.Address) {
 				txStarts++
 			},
@@ -503,7 +503,7 @@ func (s *KeeperTestSuite) TestCallEVMViewWithDataStartsIndependentTracingLifecyc
 	evmKeeper := s.Network.App.GetEVMKeeper()
 	var managers []*vmtracer.Manager
 	var collectors []vmglobaltracer.Collector
-	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		manager, ok := vmtracer.FromContext(factoryCtx)
 		s.Require().True(ok)
 		managers = append(managers, manager)
@@ -579,10 +579,10 @@ func (s *KeeperTestSuite) TestNestedCallEVMWithDataReusesTransactionTracing() {
 	txEnds := 0
 	globalEnters := 0
 	var factoryManager *vmtracer.Manager
-	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	evmKeeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		factoryManager, _ = vmtracer.FromContext(factoryCtx)
-		return factoryCtx, vmsessiontracer.New(&tracing.Hooks{
+		return factoryCtx, vmtracer.FromHooks(&tracing.Hooks{
 			OnTxStart: func(_ *tracing.VMContext, _ *ethtypes.Transaction, _ common.Address) {
 				txStarts++
 			},
@@ -630,7 +630,7 @@ func (s *KeeperTestSuite) TestCollectorActualMovementAndObservationRejection() {
 			keeper := s.Network.App.GetEVMKeeper()
 			var collector vmglobaltracer.Collector
 			rejection := errors.New("observation policy rejected")
-			keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+			keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 				collector = vmglobaltracer.NewCollector()
 				if reject {
 					_, err := collector.Observe(func(e vmtracer.Observation) error {
@@ -695,7 +695,7 @@ func (s *KeeperTestSuite) TestCollectorRetainsChildMovementAfterParentRevert() {
 	db.SetCode(parent, code, tracing.CodeChangeUnspecified)
 	s.Require().NoError(db.Commit())
 	var collector vmglobaltracer.Collector
-	keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		collector = vmglobaltracer.NewCollector()
 		return factoryCtx, collector
 	})
@@ -744,7 +744,7 @@ func (s *KeeperTestSuite) TestCollectorTokenRequestAndRawLog() {
 	s.Require().NoError(err)
 	s.Require().NoError(s.Network.NextBlock())
 	var collector vmglobaltracer.Collector
-	s.Network.App.GetEVMKeeper().SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	s.Network.App.GetEVMKeeper().SetGlobalTracerFactories(func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		collector = vmglobaltracer.NewCollector()
 		return ctx, collector
 	})
@@ -817,7 +817,7 @@ func (s *KeeperTestSuite) TestCollectorEnforcementCoverageAndFinalization() {
 			var collector vmglobaltracer.Collector
 			var manager *vmtracer.Manager
 			observed, ended := false, 0
-			keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+			keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 				manager, _ = vmtracer.FromContext(factoryCtx)
 				s.Require().NotNil(manager)
 				budget := uint64(100)
@@ -837,7 +837,7 @@ func (s *KeeperTestSuite) TestCollectorEnforcementCoverageAndFinalization() {
 					})
 					s.Require().NoError(err)
 				}
-				manager.InstallGlobal(vmsessiontracer.New(&tracing.Hooks{
+				manager.InstallGlobal(vmtracer.FromHooks(&tracing.Hooks{
 					OnTxEnd: func(receipt *ethtypes.Receipt, _ error) {
 						ended++
 						s.Require().Positive(receipt.GasUsed)
@@ -905,10 +905,10 @@ func (s *KeeperTestSuite) TestCallEVMChargesGasOnPolicyRejection() {
 				rejection := errors.New("final policy rejected")
 				var executionGas uint64
 				ends := 0
-				keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+				keeper.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 					manager, ok := vmtracer.FromContext(factoryCtx)
 					s.Require().True(ok)
-					return factoryCtx, vmsessiontracer.New(&tracing.Hooks{
+					return factoryCtx, vmtracer.FromHooks(&tracing.Hooks{
 						OnTxEnd: func(receipt *ethtypes.Receipt, _ error) {
 							ends++
 							executionGas = receipt.GasUsed

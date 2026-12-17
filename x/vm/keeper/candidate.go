@@ -160,7 +160,7 @@ func (k *Keeper) executeTxCandidate(parentCtx sdk.Context, input txCandidateInpu
 			return result, errorsmod.Wrap(err, "failed to commit stateDB")
 		}
 	}
-	if !hasHooks && !evmSucceeded {
+	if result.tracerBudgetExceeded || (!hasHooks && !evmSucceeded) {
 		return result, nil
 	}
 
@@ -215,7 +215,7 @@ func (k *Keeper) runCandidateHooks(activeCtx sdk.Context, input txCandidateInput
 			return err
 		}
 	}
-	hookLimit := input.msg.GasLimit - result.rawEVMGas
+	hookLimit := input.msg.GasLimit - result.rawEVMGas - result.tracerGas
 	hookGas, hookOutOfGas, hookErr := executePostTxHooks(activeCtx, hookLimit, func(hookCtx sdk.Context) error {
 		if input.isSimulation() {
 			return k.estimatePostTxProcessing(hookCtx, input.msg.From, input.msg, receipt)
@@ -238,7 +238,7 @@ func (k *Keeper) runCandidateHooks(activeCtx sdk.Context, input txCandidateInput
 	chargedGas, err := calculateChargedGas(
 		input.msg.GasLimit,
 		result.rawEVMGas,
-		result.hookGas,
+		result.tracerGas+result.hookGas,
 		input.cfg.FeeMarketParams.MinGasMultiplier,
 	)
 	if err != nil {

@@ -139,8 +139,11 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 				cause = fmt.Errorf("policy evaluation: %w", vmtypes.NewRevertData(tc.data))
 			}
 			var collectorSawLog bool
+			var reporter *meteredTrace
+			var tracerGas uint64
 			if tc.fromCollector {
-				keeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+				tracerGas = 5_000
+				keeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 					ctx, tracer := vmglobal.TxTraceFactory(ctx, execution)
 					collector := tracer.(vmglobal.Collector)
 					_, err := collector.Observe(func(observation vmtracer.Observation) error {
@@ -151,10 +154,14 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 						return nil
 					})
 					collector.LatchError(err)
-					return ctx, tracer
+					reporter = &meteredTrace{finalizingTrace: &finalizingTrace{Collector: collector}, pending: tracerGas}
+					return ctx, reporter
 				})
 			}
 			keeper.SetHooks(deliveryPostHook(func(ctx sdk.Context, receipt *ethtypes.Receipt) error {
+				if reporter != nil {
+					ctx.GasMeter().ConsumeGas(reporter.pending, "legacy observer settlement")
+				}
 				hookStatus, hookLogs = receipt.Status, len(receipt.Logs)
 				hookStorage = keeper.GetState(ctx, target, common.Hash{})
 				hookPayer = bank.GetBalance(ctx, payer.Bytes(), denom).Amount
@@ -198,6 +205,8 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 			require.NoError(t, hookWriteErr)
 			require.GreaterOrEqual(t, hookGas, uint64(7_000), "the post-hook must account for its policy work")
 			if tc.fromCollector {
+				require.Equal(t, 1, reporter.drains)
+				require.Zero(t, reporter.pending)
 				require.True(t, collectorSawLog, "observer must reject after the EVM executed SSTORE and LOG0")
 				require.Equal(t, ethtypes.ReceiptStatusFailed, hookStatus)
 				require.Zero(t, hookLogs)
@@ -245,7 +254,7 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 				} else {
 					require.Equal(t, vm.ErrExecutionReverted.Error(), responses[0].VmError)
 					require.Equal(t, tc.data, responses[0].Ret)
-					chargedGas = max(evmGas+hookGas, tc.floorGas)
+					chargedGas = max(evmGas+tracerGas+hookGas, tc.floorGas)
 					require.Less(t, chargedGas, gasLimit)
 				}
 				require.Empty(t, responses[0].Logs)

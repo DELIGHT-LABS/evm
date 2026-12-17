@@ -23,7 +23,7 @@ func TestPrepareCallEVMTracingReusesContextManager(t *testing.T) {
 	manager.Hooks().OnEnter(0, 0, common.Address{}, common.Address{}, nil, 0, nil)
 	defer manager.Hooks().OnExit(0, nil, 0, nil, false)
 	factoryCalls := 0
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		return factoryCtx, nil
 	})
@@ -63,7 +63,7 @@ func TestPrepareCallEVMTracingPrefersStateDBManager(t *testing.T) {
 		callManager,
 	)
 	factoryCalls := 0
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		return factoryCtx, nil
 	})
@@ -88,7 +88,7 @@ func TestPrepareCallEVMTracingReplacesInactiveManagers(t *testing.T) {
 
 	var factoryManager *vmtracer.Manager
 	factoryCalls := 0
-	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	k.SetGlobalTracerFactories(func(factoryCtx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		factoryCalls++
 		factoryManager, _ = vmtracer.FromContext(factoryCtx)
 		return factoryCtx, nil
