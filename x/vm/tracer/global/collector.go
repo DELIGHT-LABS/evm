@@ -22,6 +22,7 @@ import (
 type Collector interface {
 	vmtracer.Journal
 	Observe(vmtracer.Observer) (func(), error)
+	ObservationBudget() uint64
 }
 
 // txTraceCollector owns the execution journal, including reverted attempts.
@@ -162,6 +163,15 @@ func (c *txTraceCollector) LastObservationID() uint64 {
 	}
 
 	return c.nextObservationID
+}
+
+// ObservationBudget returns the maximum number of raw observations this collector can store.
+func (c *txTraceCollector) ObservationBudget() uint64 {
+	if c == nil {
+		return 0
+	}
+
+	return c.maxEvents
 }
 
 // SetCodeReader supplies the current StateDB code at call entry. Keeper binds
