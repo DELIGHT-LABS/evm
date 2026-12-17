@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,14 +10,20 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/stretchr/testify/mock"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	rpcbackend "github.com/cosmos/evm/rpc/backend"
 	"github.com/cosmos/evm/rpc/backend/mocks"
 	rpctypes "github.com/cosmos/evm/rpc/types"
 	"github.com/cosmos/evm/testutil/constants"
+	"github.com/cosmos/evm/testutil/integration/evm/network"
 	utiltx "github.com/cosmos/evm/testutil/tx"
+	vmtracer "github.com/cosmos/evm/x/vm/tracer"
+	vmglobaltracer "github.com/cosmos/evm/x/vm/tracer/global"
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 
 	"cosmossdk.io/math"
@@ -555,6 +562,58 @@ func (s *TestSuite) TestDoCall() {
 			}
 		})
 	}
+}
+
+func (s *TestSuite) TestDoCallUsesConfiguredGasCapInCollector() {
+	// Setup: Connect the configured RPC backend to the app's EVM query handler.
+	nw := network.New(s.create, s.options...)
+	queryCtx := nw.GetQueryContext()
+	const gasCap = uint64(50_000)
+	rpcConfig := &s.backend.Cfg.JSONRPC
+	previousCap := rpcConfig.GasCap
+	rpcConfig.GasCap = gasCap
+	k := nw.CoreApp().GetEVMKeeper()
+	height := queryCtx.BlockHeight()
+	header := RegisterHeader(s.backend.ClientCtx.Client.(*mocks.Client), &height, nil)
+	header.Header.ProposerAddress = queryCtx.BlockHeader().ProposerAddress
+
+	var collector vmglobaltracer.Collector
+	k.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		s.Require().Equal(gasCap, execution.Message.GasLimit)
+		ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+		collector = tracer.(vmglobaltracer.Collector)
+		return ctx, tracer
+	})
+	queryClient := s.backend.QueryClient.QueryClient.(*mocks.EVMQueryClient)
+	queryClient.EXPECT().EthCall(mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, req *evmtypes.EthCallRequest, opts ...grpc.CallOption) (*evmtypes.MsgEthereumTxResponse, error) {
+			s.Require().Equal(gasCap, req.GasCap)
+			return nw.GetEvmClient().EthCall(queryCtx, req, opts...)
+		}).Once()
+
+	to := common.HexToAddress("0xeeef")
+	requestedGas := hexutil.Uint64(2 * gasCap)
+
+	// Cleanup: Restore the backend gas cap and remove the test factory.
+	s.T().Cleanup(func() {
+		rpcConfig.GasCap = previousCap
+		k.SetGlobalTracerFactories()
+	})
+
+	// Test: Submit an eth_call that asks for more gas than the configured cap.
+	res, err := s.backend.DoCall(s.Ctx(), evmtypes.TransactionArgs{To: &to, Gas: &requestedGas}, rpctypes.BlockNumber(height), nil)
+
+	// Assert: The call succeeds with the capped gas and a complete root trace.
+	s.Require().NoError(err)
+	s.Require().False(res.Failed())
+	s.Require().NotNil(collector)
+	s.Require().NoError(collector.Error())
+	trace := collector.Observations()
+	s.Require().Len(trace, 2)
+	s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
+	s.Require().Equal(gasCap-params.TxGas, trace[0].Gas)
+	s.Require().Equal(vmtracer.CallExit, trace[1].Kind)
+	s.Require().True(trace[1].Status.Success)
 }
 
 func (s *TestSuite) TestGasPrice() {
