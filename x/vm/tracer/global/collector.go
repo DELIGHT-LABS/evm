@@ -25,16 +25,36 @@ type Collector interface {
 	ObservationBudget() uint64
 }
 
+// CollectorOptions configures optional retention and hook behavior for the
+// transaction-trace collector.
+type CollectorOptions struct {
+	// StreamOnly disables retaining the observation slice in memory and keeps
+	// only active call frames (O(call depth) memory). Observations() returns
+	// nil in this mode; consumers receive all events via Observe(...) and can
+	// still query CurrentCall() while a call is active.
+	StreamOnly bool
+
+	// SkipBalanceChanges omits the OnBalanceChange EVM hook when the consumer
+	// does not need balance-delta diagnostics, avoiding callback dispatch,
+	// big.Int allocations, and observation-budget consumption.
+	SkipBalanceChanges bool
+}
+
 // txTraceCollector owns the execution journal, including reverted attempts.
 type txTraceCollector struct {
 	events            []vmtracer.Observation
-	calls             map[uint64]*observationCall
+	calls             []observationCall
+	activeFrames      []vmtracer.Observation
 	stack             []uint64
 	subscribers       []observationSubscriber
 	nextCall          uint64
 	nextObservationID uint64
 	nextSubscriber    uint64
+	eventCount        uint64
 	maxEvents         uint64
+	budgetExceeded    bool
+	skippedDepth      uint64
+	opts              CollectorOptions
 	code              func(common.Address) []byte
 	err               error
 	executionErr      error
@@ -42,9 +62,14 @@ type txTraceCollector struct {
 }
 
 type observationCall struct {
-	index  int
-	parent uint64
-	status vmtracer.CallStatus
+	index            int
+	parent           uint64
+	depth            int
+	opcode           byte
+	executionAddress common.Address
+	codeAddress      common.Address
+	codeAddressKnown bool
+	status           vmtracer.CallStatus
 }
 
 type observationSubscriber struct {
@@ -66,12 +91,16 @@ func NewCollector() Collector {
 }
 
 func NewCollectorWithBudget(budget uint64) (Collector, error) {
+	return NewCollectorWithOptions(budget, CollectorOptions{})
+}
+
+func NewCollectorWithOptions(budget uint64, opts CollectorOptions) (Collector, error) {
 	if budget == 0 {
 		return nil, errors.New("collector requires a positive budget")
 	}
 	return &txTraceCollector{
-		calls:     make(map[uint64]*observationCall),
 		maxEvents: budget,
+		opts:      opts,
 	}, nil
 }
 
@@ -80,10 +109,24 @@ func (c *txTraceCollector) Hooks() *tracing.Hooks {
 	if c == nil {
 		return nil
 	}
-	return &tracing.Hooks{
+	hooks := &tracing.Hooks{
 		OnEnter: c.onEnter,
 		OnExit:  c.onExit,
-		OnBalanceChange: func(addr common.Address, prev, next *big.Int, reason tracing.BalanceChangeReason) {
+		OnLog: func(log *ethtypes.Log) {
+			if c.budgetExceeded {
+				return
+			}
+			c.emitObservation(vmtracer.Observation{
+				Kind: vmtracer.Log,
+				Log:  log,
+			})
+		},
+	}
+	if !c.opts.SkipBalanceChanges {
+		hooks.OnBalanceChange = func(addr common.Address, prev, next *big.Int, reason tracing.BalanceChangeReason) {
+			if c.budgetExceeded {
+				return
+			}
 			c.emitObservation(vmtracer.Observation{
 				Kind:            vmtracer.BalanceChange,
 				Target:          addr,
@@ -91,14 +134,9 @@ func (c *txTraceCollector) Hooks() *tracing.Hooks {
 				CurrentBalance:  next,
 				BalanceReason:   reason,
 			})
-		},
-		OnLog: func(log *ethtypes.Log) {
-			c.emitObservation(vmtracer.Observation{
-				Kind: vmtracer.Log,
-				Log:  log,
-			})
-		},
+		}
 	}
+	return hooks
 }
 
 func (*txTraceCollector) TakeExecutionGas() uint64 { return 0 }
@@ -187,21 +225,33 @@ func (c *txTraceCollector) SetCodeReader(reader func(common.Address) []byte) fun
 	return func() { c.code = previous }
 }
 
+func (c *txTraceCollector) callByID(id uint64) *observationCall {
+	if id == 0 || id > uint64(len(c.calls)) {
+		return nil
+	}
+	return &c.calls[id-1]
+}
+
 // status combines the local outcome with any enclosing rollback. Attempts
 // remain stored; a later parent revert changes their effective status on read.
 func (c *txTraceCollector) status(id uint64) vmtracer.CallStatus {
-	f := c.calls[id]
+	f := c.callByID(id)
 	if f == nil {
 		return vmtracer.CallStatus{}
 	}
 
 	result := f.status
-	for parent := f.parent; parent != 0; parent = c.calls[parent].parent {
-		if c.calls[parent].status.Reverted {
+	for parent := f.parent; parent != 0; {
+		p := c.callByID(parent)
+		if p == nil {
+			break
+		}
+		if p.status.Reverted {
 			result.Reverted = true
 			result.Success = false
 			break
 		}
+		parent = p.parent
 	}
 
 	return result
@@ -210,11 +260,18 @@ func (c *txTraceCollector) status(id uint64) vmtracer.CallStatus {
 // CurrentCall returns the active call's facts without requiring caller-side
 // stack reconstruction. It does not infer AA evidence.
 func (c *txTraceCollector) CurrentCall() (vmtracer.Observation, bool) {
-	if c == nil {
+	if c == nil || c.skippedDepth > 0 {
 		return vmtracer.Observation{}, false
 	}
 
-	f := c.calls[c.currentObservationCall()]
+	if c.opts.StreamOnly {
+		if len(c.activeFrames) == 0 {
+			return vmtracer.Observation{}, false
+		}
+		return cloneObservation(c.activeFrames[len(c.activeFrames)-1]), true
+	}
+
+	f := c.callByID(c.currentObservationCall())
 	if f == nil || f.index >= len(c.events) {
 		return vmtracer.Observation{}, false
 	}
@@ -255,7 +312,7 @@ func (c *txTraceCollector) Observe(fn vmtracer.Observer) (func(), error) {
 }
 
 func (c *txTraceCollector) Observations() []vmtracer.Observation {
-	if c == nil {
+	if c == nil || c.opts.StreamOnly {
 		return nil
 	}
 
@@ -281,43 +338,76 @@ func (c *txTraceCollector) currentObservationCall() uint64 {
 	return 0
 }
 
-func (c *txTraceCollector) emitObservation(e vmtracer.Observation) {
+func (c *txTraceCollector) emitObservation(e vmtracer.Observation) bool {
 	if c == nil {
-		return
+		return false
 	}
 
 	c.nextObservationID++
-	if uint64(len(c.events)) >= c.maxEvents {
-		c.collectionError(errors.New("raw observation budget exceeded"))
-		return
+	if c.budgetExceeded {
+		return false
 	}
+	if c.eventCount >= c.maxEvents {
+		c.budgetExceeded = true
+		c.collectionError(errors.New("raw observation budget exceeded"))
+		return false
+	}
+	c.eventCount++
 
 	e.ObservationID = c.nextObservationID
 	if e.CallID == 0 {
 		e.CallID = c.currentObservationCall()
 	}
 
-	if f := c.calls[e.CallID]; f != nil && f.index < len(c.events) {
-		enter := c.events[f.index]
-		e.ParentCallID = f.parent
-		e.Depth = enter.Depth
-		e.ExecutionAddress = enter.ExecutionAddress
-		e.CodeAddress = enter.CodeAddress
-		e.CodeAddressKnown = enter.CodeAddressKnown
+	if e.Kind != vmtracer.CallEnter {
+		if c.opts.StreamOnly {
+			if len(c.activeFrames) > 0 {
+				enter := c.activeFrames[len(c.activeFrames)-1]
+				if enter.CallID == e.CallID {
+					e.ParentCallID = enter.ParentCallID
+					e.Depth = enter.Depth
+					e.ExecutionAddress = enter.ExecutionAddress
+					e.CodeAddress = enter.CodeAddress
+					e.CodeAddressKnown = enter.CodeAddressKnown
+				}
+			}
+		} else if f := c.callByID(e.CallID); f != nil {
+			e.ParentCallID = f.parent
+			e.Depth = f.depth
+			e.ExecutionAddress = f.executionAddress
+			e.CodeAddress = f.codeAddress
+			e.CodeAddressKnown = f.codeAddressKnown
+		}
 	}
 
-	e.Status = c.status(e.CallID)
-	e = cloneObservation(e)
-	c.events = append(c.events, e)
-	subscribers := append([]observationSubscriber(nil), c.subscribers...)
+	// While an observation is emitted live, no enclosing ancestor has exited or
+	// reverted yet. CallExit already carries its local status from onExit; all
+	// other live observations have an active zero status.
+	if !c.opts.StreamOnly {
+		e = cloneObservation(e)
+		c.events = append(c.events, e)
+	}
 
-	for _, sub := range subscribers {
+	switch len(c.subscribers) {
+	case 0:
+	case 1:
+		sub := c.subscribers[0]
 		c.LatchError(sub.fn(cloneObservation(e)))
+	default:
+		subscribers := append([]observationSubscriber(nil), c.subscribers...)
+		for _, sub := range subscribers {
+			c.LatchError(sub.fn(cloneObservation(e)))
+		}
 	}
+	return true
 }
 
 func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
 	if c == nil {
+		return
+	}
+	if c.budgetExceeded {
+		c.skippedDepth++
 		return
 	}
 
@@ -379,12 +469,32 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 		c.collectionError(errors.New("code reader unavailable at call entry"))
 	}
 
-	c.calls[e.CallID] = &observationCall{
-		index:  len(c.events),
-		parent: parent,
+	if c.opts.StreamOnly {
+		c.activeFrames = append(c.activeFrames, cloneObservation(e))
+	} else {
+		c.calls = append(c.calls, observationCall{
+			index:            len(c.events),
+			parent:           parent,
+			depth:            depth,
+			opcode:           typ,
+			executionAddress: e.ExecutionAddress,
+			codeAddress:      e.CodeAddress,
+			codeAddressKnown: e.CodeAddressKnown,
+		})
 	}
 	c.stack = append(c.stack, e.CallID)
-	c.emitObservation(e)
+	if !c.emitObservation(e) {
+		if c.opts.StreamOnly {
+			c.activeFrames[len(c.activeFrames)-1] = vmtracer.Observation{}
+			c.activeFrames = c.activeFrames[:len(c.activeFrames)-1]
+		} else {
+			c.calls = c.calls[:len(c.calls)-1]
+		}
+		c.nextCall--
+		c.stack = c.stack[:len(c.stack)-1]
+		c.skippedDepth++
+		return
+	}
 
 	if typ == byte(vm.CALL) && len(input) >= 4 && (bytes.Equal(input[:4], erc20TransferSelector) || bytes.Equal(input[:4], erc20TransferFromSelector)) {
 		c.emitObservation(vmtracer.Observation{
@@ -401,6 +511,10 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 	if c == nil {
 		return
 	}
+	if c.skippedDepth > 0 {
+		c.skippedDepth--
+		return
+	}
 
 	if len(c.stack) > 0 && c.stack[len(c.stack)-1] == 0 {
 		c.stack = c.stack[:len(c.stack)-1]
@@ -413,17 +527,38 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 		return
 	}
 
-	f := c.calls[id]
-	f.status = vmtracer.CallStatus{
+	status := vmtracer.CallStatus{
 		Exited:   true,
 		Success:  err == nil && !reverted,
 		Reverted: reverted,
 		Error:    err,
 	}
 
+	if c.opts.StreamOnly {
+		c.emitObservation(vmtracer.Observation{
+			Kind:     vmtracer.CallExit,
+			CallID:   id,
+			Status:   status,
+			Output:   output,
+			Gas:      gas,
+			Err:      err,
+			Reverted: reverted,
+		})
+		if len(c.activeFrames) > 0 {
+			c.activeFrames[len(c.activeFrames)-1] = vmtracer.Observation{}
+			c.activeFrames = c.activeFrames[:len(c.activeFrames)-1]
+		}
+		c.stack = c.stack[:len(c.stack)-1]
+		return
+	}
+
+	f := c.callByID(id)
+	f.status = status
+
 	c.emitObservation(vmtracer.Observation{
 		Kind:     vmtracer.CallExit,
 		CallID:   id,
+		Status:   status,
 		Output:   output,
 		Gas:      gas,
 		Err:      err,
@@ -436,18 +571,25 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 // RecordNativeTransfer is called only after the EVM Transfer function executes.
 // Balance callbacks are separate facts and are never tuple-deduplicated or paired.
 func (c *txTraceCollector) RecordNativeTransfer(from, to common.Address, value *big.Int) {
-	if c == nil || value == nil || value.Sign() == 0 {
+	if c == nil || c.budgetExceeded || value == nil || value.Sign() == 0 {
 		return
 	}
 
-	id := c.currentObservationCall()
-	f := c.calls[id]
-	if f == nil || f.index >= len(c.events) {
-		c.collectionError(errors.New("movement outside recorded call"))
-		return
+	var opcode byte
+	if c.opts.StreamOnly {
+		if len(c.activeFrames) == 0 {
+			c.collectionError(errors.New("movement outside recorded call"))
+			return
+		}
+		opcode = c.activeFrames[len(c.activeFrames)-1].Opcode
+	} else {
+		f := c.callByID(c.currentObservationCall())
+		if f == nil {
+			c.collectionError(errors.New("movement outside recorded call"))
+			return
+		}
+		opcode = f.opcode
 	}
-
-	opcode := c.events[f.index].Opcode
 	if opcode != byte(vm.CALL) && opcode != byte(vm.CREATE) && opcode != byte(vm.CREATE2) {
 		c.collectionError(fmt.Errorf("movement in unsupported opcode %x", opcode))
 		return

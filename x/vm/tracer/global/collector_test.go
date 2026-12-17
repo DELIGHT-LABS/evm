@@ -254,3 +254,136 @@ func assertMarooTraceStructure(t *testing.T, events []vmtracer.Observation) {
 	}
 	require.Empty(t, stack)
 }
+
+func TestStreamOnlyCollectorDeliversEventsWithoutRetainingJournal(t *testing.T) {
+	c, err := NewCollectorWithOptions(10, CollectorOptions{StreamOnly: true})
+	require.NoError(t, err)
+	c.SetCodeReader(func(common.Address) []byte { return nil })
+
+	var streamed []vmtracer.Observation
+	var observedCurrent vmtracer.Observation
+	var hasCurrent bool
+	unsub, err := c.Observe(func(e vmtracer.Observation) error {
+		streamed = append(streamed, e)
+		if e.Kind == vmtracer.NativeTransfer {
+			observedCurrent, hasCurrent = c.CurrentCall()
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	defer unsub()
+
+	from, to, token := common.HexToAddress("0xaa"), common.HexToAddress("0xbb"), common.HexToAddress("0xcc")
+	c.Hooks().OnEnter(0, byte(vm.CALL), from, token, []byte{0xa9, 0x05, 0x9c, 0xbb}, 1000, big.NewInt(5))
+	c.RecordNativeTransfer(from, to, big.NewInt(5))
+	c.Hooks().OnEnter(1, byte(vm.SELFDESTRUCT), token, to, nil, 0, big.NewInt(2))
+	c.Hooks().OnExit(1, nil, 0, nil, false)
+	c.Hooks().OnLog(transferLog(token, from, to, 9))
+	c.Hooks().OnExit(0, nil, 500, vm.ErrExecutionReverted, true)
+
+	require.NoError(t, c.Error())
+	require.Nil(t, c.Observations())
+	require.True(t, hasCurrent)
+	require.Equal(t, uint64(1), observedCurrent.CallID)
+	require.Equal(t, token, observedCurrent.Target)
+
+	_, activeAfterExit := c.CurrentCall()
+	require.False(t, activeAfterExit)
+
+	raw := c.(*txTraceCollector)
+	require.Empty(t, raw.events)
+	require.Empty(t, raw.calls)
+	require.Empty(t, raw.activeFrames)
+
+	kinds := []vmtracer.ObservationKind{
+		vmtracer.CallEnter,
+		vmtracer.ERC20Call,
+		vmtracer.NativeTransfer,
+		vmtracer.NativeTransfer, // SELFDESTRUCT
+		vmtracer.Log,
+		vmtracer.CallExit,
+	}
+	require.Len(t, streamed, len(kinds))
+	for i, kind := range kinds {
+		require.Equal(t, kind, streamed[i].Kind)
+		require.Equal(t, uint64(1), streamed[i].CallID)
+		require.Equal(t, token, streamed[i].ExecutionAddress)
+	}
+	require.True(t, streamed[len(streamed)-1].Status.Reverted)
+	require.False(t, streamed[0].Status.Reverted)
+
+	// Enforce observation budget even without retaining c.events.
+	capped, err := NewCollectorWithOptions(2, CollectorOptions{StreamOnly: true})
+	require.NoError(t, err)
+	capped.SetCodeReader(func(common.Address) []byte { return nil })
+	_, err = capped.Observe(func(vmtracer.Observation) error { return nil })
+	require.NoError(t, err)
+	capped.Hooks().OnEnter(0, byte(vm.CALL), from, to, nil, 100, nil)
+	capped.Hooks().OnLog(&ethtypes.Log{Address: to})
+	capped.Hooks().OnLog(&ethtypes.Log{Address: to}) // exceeds budget=2
+	capped.Hooks().OnExit(0, nil, 0, nil, false)
+	require.ErrorContains(t, capped.ExecutionError(), "raw observation budget exceeded")
+}
+
+func TestSingleSubscriberSnapshotSemantics(t *testing.T) {
+	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{StreamOnly: true})
+	require.NoError(t, err)
+	c.SetCodeReader(func(common.Address) []byte { return nil })
+
+	secondCalls := 0
+	var unsubFirst func()
+	firstCalls := 0
+	unsubFirst, err = c.Observe(func(vmtracer.Observation) error {
+		firstCalls++
+		unsubFirst()
+		_, err := c.Observe(func(vmtracer.Observation) error {
+			secondCalls++
+			return nil
+		})
+		return err
+	})
+	require.NoError(t, err)
+
+	c.Hooks().OnEnter(0, byte(vm.CALL), common.HexToAddress("0x1"), common.HexToAddress("0x2"), nil, 100, nil)
+	require.Equal(t, 1, firstCalls)
+	require.Equal(t, 0, secondCalls, "subscriber added mid-dispatch must not see current event")
+
+	c.Hooks().OnExit(0, nil, 50, nil, false)
+	require.Equal(t, 1, firstCalls)
+	require.Equal(t, 1, secondCalls)
+}
+
+func TestSkipBalanceChanges(t *testing.T) {
+	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{
+		StreamOnly:         true,
+		SkipBalanceChanges: true,
+	})
+	require.NoError(t, err)
+	require.Nil(t, c.Hooks().OnBalanceChange)
+}
+
+func BenchmarkCollectorEmit(b *testing.B) {
+	from, to := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
+	input := []byte{0x12, 0x34, 0x56, 0x78}
+	for _, streamOnly := range []bool{false, true} {
+		name := "retained"
+		if streamOnly {
+			name = "stream_only"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				c, _ := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{StreamOnly: streamOnly})
+				c.SetCodeReader(func(common.Address) []byte { return nil })
+				_, _ = c.Observe(func(vmtracer.Observation) error { return nil })
+				hooks := c.Hooks()
+				hooks.OnEnter(0, byte(vm.CALL), from, to, input, 1_000_000, nil)
+				for range 1000 {
+					hooks.OnEnter(1, byte(vm.CALL), to, from, input, 10_000, nil)
+					hooks.OnExit(1, nil, 100, nil, false)
+				}
+				hooks.OnExit(0, nil, 100_000, nil, false)
+			}
+		})
+	}
+}

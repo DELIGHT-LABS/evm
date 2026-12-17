@@ -230,3 +230,22 @@ func TestTxTraceFactoryPropagatesExecutionErrors(t *testing.T) {
 		require.ErrorContains(t, err, "call exit without call")
 	})
 }
+
+func TestTxTraceFactoryWithOptionsAndGasBudget(t *testing.T) {
+	ctx := sdk.Context{}.WithContext(context.Background())
+
+	factory := TxTraceFactoryWithOptions(CollectorOptions{StreamOnly: true, SkipBalanceChanges: true})
+
+	// Low gas limit floors at DefaultObservationBudget
+	_, trLow := factory(ctx, vmtracer.ExecutionInfo{
+		Message: core.Message{GasLimit: 100_000},
+	})
+	require.Equal(t, DefaultObservationBudget, trLow.(Collector).ObservationBudget())
+	require.Nil(t, trLow.Hooks().OnBalanceChange)
+
+	// Large gas limit scales up to MaxObservationBudget
+	_, trHigh := factory(ctx, vmtracer.ExecutionInfo{
+		Message: core.Message{GasLimit: math.MaxUint64 / 2},
+	})
+	require.Equal(t, MaxObservationBudget, trHigh.(Collector).ObservationBudget())
+}
