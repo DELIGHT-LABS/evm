@@ -662,7 +662,7 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 		// Don't turn them into retryable gas shortfalls during estimation.
 		parentViewOOG := isParentViewOutOfGas(result.cause)
 		viewBudgetExhausted := parentViewOOG && (result.tracerBudgetExceeded || result.rawEVMGas+result.tracerGas >= msg.GasLimit)
-		if ((result.tracerBudgetExceeded && result.cause == nil) || viewBudgetExhausted) &&
+		if ((result.tracerBudgetExceeded && rejectionErr == nil) || viewBudgetExhausted) &&
 			(vmErr == nil || errors.Is(vmErr, vm.ErrExecutionReverted)) {
 			rejectionErr = nil
 			result.tracerBudgetExceeded = true

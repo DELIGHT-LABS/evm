@@ -726,6 +726,42 @@ func TestSimulationTracerGasPreservesDomainRejectionAfterInvalid(t *testing.T) {
 	}
 }
 
+func TestSimulationTracerGasOverridesDomainRejection(t *testing.T) {
+	f := newCallRPCFixture(t)
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		return ctx, &meteredTrace{
+			finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector), failure: traceDenial{}},
+			pending:         100_000,
+		}
+	})
+
+	lowGas := hexutil.Uint64(50_000)
+	args := vmtypes.TransactionArgs{To: &f.target, Gas: &lowGas}
+	var out hexutil.Bytes
+	err := f.client.Call(&out, "eth_call", args, f.height)
+	require.ErrorContains(t, err, vm.ErrOutOfGas.Error())
+	var revert rpc.DataError
+	if errors.As(err, &revert) {
+		require.Nil(t, revert.ErrorData(), "gas exhaustion must not return domain revert data")
+	}
+	var call struct {
+		GasUsed hexutil.Uint64
+		Error   string
+		Output  string
+	}
+	require.NoError(t, f.client.Call(&call, "debug_traceCall", args, f.height, map[string]any{"tracer": "callTracer"}))
+	require.Equal(t, lowGas, call.GasUsed)
+	require.Equal(t, vm.ErrOutOfGas.Error(), call.Error)
+	require.Empty(t, call.Output)
+
+	highGas := hexutil.Uint64(200_000)
+	args.Gas = &highGas
+	err = f.client.Call(&out, "eth_call", args, f.height)
+	require.ErrorAs(t, err, &revert)
+	require.Equal(t, "0xdead", revert.ErrorData())
+}
+
 func TestEstimateRechecksAfterTracerExhaustsZeroBudget(t *testing.T) {
 	nw := network.NewUnitTestNetwork(createNetworkApp)
 	keeper := nw.App.GetEVMKeeper()
