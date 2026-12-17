@@ -24,8 +24,16 @@ type txTraceContext struct {
 // call, asset movement, balance and log collection.
 // The returned collector exposes its effective limit via ObservationBudget.
 func TxTraceFactory(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
-	collector, _ := NewCollectorWithBudget(txObservationBudget(ctx, execution.Message.GasLimit))
-	return WithCollector(ctx, execution.TxIndex, collector), collector
+	return TxTraceFactoryWithOptions(CollectorOptions{})(ctx, execution)
+}
+
+// TxTraceFactoryWithOptions returns a GlobalFactory that creates a collector
+// configured with opts and a gas-derived observation budget.
+func TxTraceFactoryWithOptions(opts CollectorOptions) vmtracer.GlobalFactory {
+	return func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		collector, _ := NewCollectorWithOptions(txObservationBudget(ctx, execution.Message.GasLimit), opts)
+		return WithCollector(ctx, execution.TxIndex, collector), collector
+	}
 }
 
 const (

@@ -25,7 +25,12 @@
 // copied separately for storage, observer delivery, and journal reads. Apps
 // adding native precompiles must account for the records their extensions
 // produce, including logs and nested calls whose output is later reverted.
-// Explicit collectors created with NewCollectorWithBudget use that hard limit.
+// Explicit collectors created with NewCollectorWithBudget or
+// NewCollectorWithOptions use that hard limit. Consumers that only stream
+// observations via Observe(...) can enable CollectorOptions.StreamOnly to avoid
+// retaining the observation slice in memory (keeping O(call depth) active
+// frames only), and CollectorOptions.SkipBalanceChanges to omit the
+// OnBalanceChange hook when balance deltas are unused.
 //
 // # Recommended EVM execution APIs
 //
