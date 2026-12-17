@@ -151,7 +151,7 @@ func TestTracePostHookOverridesRootOutcome(t *testing.T) {
 			state := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
 			state.SetCode(target, common.FromHex(tc.code), tracing.CodeChangeUnspecified)
 			require.NoError(t, state.Commit())
-			keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+			keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 				ctx, tr := vmglobal.TxTraceFactory(ctx, info)
 				return ctx, &finalizingTrace{Collector: tr.(vmglobal.Collector), failure: tc.cause}
 			})

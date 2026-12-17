@@ -703,7 +703,7 @@ func (s *KeeperTestSuite) TestFailedTransactionPostTxHookRetainsTracingContext()
 	evmKeeper := s.Network.App.GetEVMKeeper()
 	evmKeeper.SetGlobalTracerFactories(
 		vmglobaltracer.TxTraceFactory,
-		func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+		func(ctx sdk.Context, _ vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 			return ctx.WithValue(factoryContextKey{}, marker), nil
 		},
 	)

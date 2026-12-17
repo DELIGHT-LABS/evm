@@ -40,7 +40,11 @@ func TestEstimateGasRetriesParentLimitedView(t *testing.T) {
 	var gasCap *big.Int
 	var fixedMeter, sawRetry bool
 	var viewErr, readerFailure error
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		if info.Message.To != nil && *info.Message.To == invalid {
+			ctx, collector := vmglobal.TxTraceFactory(ctx, info)
+			return ctx, &meteredTrace{finalizingTrace: &finalizingTrace{Collector: collector.(vmglobal.Collector)}, pending: 1}
+		}
 		if info.Message.To != nil && *info.Message.To == reader && readerFailure != nil {
 			ctx, collector := vmglobal.TxTraceFactory(ctx, info)
 			return ctx, &finalizingTrace{Collector: collector.(vmglobal.Collector), failure: readerFailure}
@@ -100,6 +104,9 @@ func TestEstimateGasRetriesParentLimitedView(t *testing.T) {
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "gas required exceeds allowance")
 			require.Error(t, viewErr)
+			if tc.to == invalid {
+				require.ErrorContains(t, viewErr, "invalid opcode")
+			}
 			require.False(t, vmtypes.IsEstimateGasBudgetError(viewErr))
 			if tc.fault != nil {
 				require.ErrorIs(t, viewErr, tc.fault)
@@ -197,7 +204,7 @@ func TestEstimateGasThroughNestedView(t *testing.T) {
 	require.NoError(t, state.Commit())
 
 	var innerPassed, lowerFailed bool
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		if info.Message.To == nil {
 			return ctx, nil
 		}
@@ -261,7 +268,7 @@ func checkViewGasTransferShortcut(t *testing.T, f callRPCFixture) {
 	var probes []uint64
 	var failAt uint64
 	var viewCap *big.Int
-	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		if info.Message.To == nil || *info.Message.To != recipient {
 			return ctx, nil
 		}

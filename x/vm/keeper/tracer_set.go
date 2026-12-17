@@ -43,7 +43,7 @@ func (k Keeper) prepareTracing(
 		if factory == nil {
 			continue
 		}
-		var executionTracer vmtracer.Tracer
+		var executionTracer vmtracer.GlobalTracer
 		ctx, executionTracer = factory(ctx, execution)
 		manager.InstallGlobal(executionTracer)
 	}

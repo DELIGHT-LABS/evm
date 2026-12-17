@@ -100,6 +100,8 @@ func (c *txTraceCollector) Hooks() *tracing.Hooks {
 	}
 }
 
+func (*txTraceCollector) TakeExecutionGas() uint64 { return 0 }
+
 // FinalizeExecution leaves final checks to applications embedding the collector.
 func (*txTraceCollector) FinalizeExecution(sdk.Context, *ethtypes.Receipt, error) error {
 	return nil

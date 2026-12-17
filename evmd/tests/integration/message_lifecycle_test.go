@@ -19,9 +19,137 @@ import (
 	"github.com/cosmos/evm/x/vm/statedb"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	vmglobal "github.com/cosmos/evm/x/vm/tracer/global"
+	vmtypes "github.com/cosmos/evm/x/vm/types"
 
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
+
+type meteredTrace struct {
+	*finalizingTrace
+	pending uint64
+	drains  int
+}
+
+func (t *meteredTrace) TakeExecutionGas() uint64 {
+	t.drains++
+	gas := t.pending
+	t.pending = 0
+	return gas
+}
+
+func TestNativeTracerGas(t *testing.T) {
+	from, target := common.HexToAddress("0x2345"), common.HexToAddress("0x1234")
+	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(from.Bytes()))
+	keeper := nw.App.GetEVMKeeper()
+	state := nw.GetStateDB()
+	state.SetCode(target, common.FromHex("0x600160005500"), tracing.CodeChangeUnspecified)
+	require.NoError(t, state.Commit())
+	const cost = 4000
+	var reporter *meteredTrace
+	var failure error
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		reporter = &meteredTrace{finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector)}}
+		reporter.end = func(error) { reporter.pending += 1000 }
+		reporter.finalize = func(*types.Receipt, error) error {
+			reporter.pending += cost - 1000
+			return failure
+		}
+		return ctx, reporter
+	})
+	const base = 21_000 + 22_100 + 6 // two pushes and a cold SSTORE
+	for _, tc := range []struct {
+		name       string
+		internal   bool
+		limit, cap uint64
+		failure    error
+	}{
+		{"view", false, 100_000, base + cost, nil},
+		{"view intrinsic rejection", false, 100_000, 20_000, nil},
+		{"internal intrinsic rejection", true, 100_000, 20_000, nil},
+		{"view cap", false, 100_000, base + cost - 1, nil},
+		{"view parent", false, base + cost - 1, 100_000, nil},
+		{"internal commit blocked", true, 100_000, base + cost - 1, nil},
+		{"internal denial", true, 100_000, base + cost, traceDenial{}},
+		{"internal observer failure", true, 100_000, base + cost, errors.New("observer failed")},
+		{"internal commit", true, 100_000, base + cost, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure = tc.failure
+			parent, _ := nw.GetContext().CacheContext()
+			ctx := parent.WithGasMeter(storetypes.NewGasMeter(tc.limit + 11))
+			ctx.GasMeter().ConsumeGas(11, "prior work")
+			cap := new(big.Int).SetUint64(tc.cap)
+			var res *vmtypes.MsgEthereumTxResponse
+			var db *statedb.StateDB
+			var err error
+			if tc.internal {
+				db = statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
+				res, err = keeper.CallEVMWithData(ctx, db, from, &target, nil, true, false, cap)
+			} else {
+				res, err = keeper.CallEVMViewWithData(ctx, from, &target, nil, cap)
+			}
+			require.Equal(t, 1, reporter.drains)
+			if tc.cap < 21_000 {
+				require.ErrorIs(t, err, core.ErrIntrinsicGas)
+				require.Nil(t, res)
+				require.EqualValues(t, 11+1_000, ctx.GasMeter().GasConsumed())
+				return
+			}
+			require.NotNil(t, res, "%v", err)
+			require.Equal(t, min(tc.limit, tc.cap, uint64(base+cost)), res.GasUsed)
+			require.Equal(t, res.GasUsed+11, ctx.GasMeter().GasConsumed())
+			switch {
+			case tc.failure != nil:
+				require.ErrorIs(t, err, tc.failure)
+			case tc.limit < base+cost:
+				require.ErrorIs(t, err, sdkerrors.ErrOutOfGas)
+			case tc.cap < base+cost:
+				require.ErrorContains(t, err, vm.ErrOutOfGas.Error())
+				require.NotErrorIs(t, err, sdkerrors.ErrOutOfGas)
+			default:
+				require.NoError(t, err)
+			}
+			if tc.internal && err != nil {
+				// A later commit on the same StateDB must publish only the second SSTORE.
+				failure = nil
+				other := common.HexToAddress("0x5678")
+				db.SetCode(other, common.FromHex("0x600160005500"), tracing.CodeChangeUnspecified)
+				_, retryErr := keeper.CallEVMWithData(ctx, db, from, &other, nil, true, false, big.NewInt(base+cost))
+				require.NoError(t, retryErr)
+				require.Equal(t, common.HexToHash("0x1"), keeper.GetState(parent, other, common.Hash{}))
+			}
+			slot := keeper.GetState(parent, target, common.Hash{})
+			require.Equal(t, tc.internal && err == nil, slot != (common.Hash{}))
+		})
+	}
+}
+
+func TestNativeTracerGasPreservesExceptionalHalts(t *testing.T) {
+	from, target := common.HexToAddress("0x2345"), common.HexToAddress("0x1234")
+	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(from.Bytes()))
+	keeper := nw.App.GetEVMKeeper()
+	for _, tc := range []struct{ code, want string }{
+		{"0xfe", "invalid opcode"},
+		{"0x5b600056", vm.ErrOutOfGas.Error()},
+	} {
+		for _, pending := range []uint64{0, 1} {
+			keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+				ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+				return ctx, &meteredTrace{finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector)}, pending: pending}
+			})
+			ctx := nw.GetContext().WithGasMeter(storetypes.NewGasMeter(100_000))
+			db := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
+			db.SetCode(target, common.FromHex(tc.code), tracing.CodeChangeUnspecified)
+			res, err := keeper.CallEVMWithData(ctx, db, from, &target, nil, true, false, big.NewInt(30_000))
+			require.ErrorContains(t, err, tc.want)
+			require.EqualValues(t, 30_000, res.GasUsed)
+			require.EqualValues(t, 100_000, ctx.GasMeter().GasConsumed())
+		}
+	}
+}
 
 // Exercise native reentry while the real StateDB publishes to the app keeper.
 type reenteringAccountKeeper struct {
@@ -68,7 +196,7 @@ func TestApplyMessageReaderLifecycle(t *testing.T) {
 				cause = traceDenial{}
 			}
 			var finalized int
-			manager.InstallGlobal(&finalizingTrace{
+			reporter := &meteredTrace{pending: 123, finalizingTrace: &finalizingTrace{
 				Collector: collector,
 				failure:   cause,
 				end:       func(err error) { ends = append(ends, err) },
@@ -80,7 +208,8 @@ func TestApplyMessageReaderLifecycle(t *testing.T) {
 					finalized++
 					return nil
 				},
-			})
+			}}
+			manager.InstallGlobal(reporter)
 			txConfig := statedb.NewEmptyTxConfig()
 			parentDB := statedb.New(ctx, keeper, txConfig)
 			parentDB.SetCode(probe, types.AddressToDelegation(parentImpl), tracing.CodeChangeUnspecified)
@@ -114,10 +243,15 @@ func TestApplyMessageReaderLifecycle(t *testing.T) {
 			}
 
 			response, err := keeper.ApplyMessageWithConfig(ctx, db, msg, hooks, true, tc.nested, cfg, txConfig, false, overrides)
-			if tc.override || tc.nested || tc.gas == 1 {
+			if tc.override || tc.nested {
 				require.Zero(t, finalized)
+				require.Zero(t, reporter.drains)
+			} else if tc.gas == 1 {
+				require.Zero(t, finalized)
+				require.Equal(t, 1, reporter.drains)
 			} else {
 				require.Equal(t, 1, finalized)
+				require.Equal(t, 1, reporter.drains)
 			}
 
 			wantAddresses := []common.Address{parentImpl, nextImpl}
@@ -178,7 +312,7 @@ func TestApplicationFinalizationBeforeInternalCommit(t *testing.T) {
 	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(sender.Bytes()))
 	keeper := nw.App.GetEVMKeeper()
 	var outcomes []error
-	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
 		return ctx, &finalizingTrace{
 			Collector: raw.(vmglobal.Collector),
@@ -214,7 +348,7 @@ func TestViewPreservesObserverFailureBeforeGasValidation(t *testing.T) {
 	nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(sender.Bytes()))
 	keeper := nw.App.GetEVMKeeper()
 	failure := errors.New("observer unavailable")
-	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.Tracer) {
+	keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
 		journal := raw.(vmglobal.Collector)
 		return ctx, &finalizingTrace{

@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -272,10 +273,10 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (re
 		txConfig: txConfig,
 		tracer:   rpcHooks,
 	})
-	if result != nil && (result.hookFailed || result.outOfGas) {
-		chargedGas := result.response.GasUsed
-		if err != nil {
-			chargedGas = ctx.GasMeter().Limit()
+	if result != nil && (result.hookFailed || result.outOfGas || result.tracerOutOfGas) {
+		chargedGas := ctx.GasMeter().Limit()
+		if err == nil && result.response != nil {
+			chargedGas = result.response.GasUsed
 		}
 		k.Logger(ctx).Error(
 			"tx post processing failed",
@@ -283,10 +284,11 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (re
 			"tx_type", tx.Type(),
 			"tx_index", txConfig.TxIndex,
 			"evm_raw_gas_used", result.rawEVMGas,
+			"tracer_gas_used", result.tracerGas,
 			"post_hook_gas_used", result.hookGas,
 			"charged_gas_used", chargedGas,
 			"gas_limit", msg.GasLimit,
-			"out_of_gas", result.outOfGas,
+			"out_of_gas", result.outOfGas || result.tracerOutOfGas,
 		)
 	}
 	if err != nil {
@@ -302,10 +304,13 @@ func (k *Keeper) ApplyTransaction(ctx sdk.Context, tx *ethtypes.Transaction) (re
 }
 
 type messageResult struct {
-	response        *types.MsgEthereumTxResponse
-	rawEVMGas       uint64
-	executionRefund uint64
-	cause           error
+	response             *types.MsgEthereumTxResponse
+	rawEVMGas            uint64
+	tracerGas            uint64
+	tracerBudgetExceeded bool
+	tracerOutOfGas       bool
+	executionRefund      uint64
+	cause                error
 }
 
 // applyDomainRejection discards only the applied refund earned inside a
@@ -401,7 +406,7 @@ func (k *Keeper) prepareOverrideContext(ctx sdk.Context, overrides *rpctypes.Sta
 }
 
 // executeMessage runs the shared EVM core. Only direct callers commit here.
-func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input txCandidateInput, commit, callFromPrecompile, internal bool) (_ messageResult, err error) {
+func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input txCandidateInput, commit, callFromPrecompile, internal bool) (result messageResult, err error) {
 	msg, cfg, txConfig := input.msg, input.cfg, input.txConfig
 	tracingHooks, tx := input.tracer, input.tx
 	var (
@@ -457,9 +462,6 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 
 	txEnded := false
 	finishTx := func() {
-		if txEnded {
-			return
-		}
 		txEnded = true
 		if vmCfg.Tracer != nil && vmCfg.Tracer.OnTxEnd != nil {
 			endErr := vmErr
@@ -469,8 +471,19 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 			vmCfg.Tracer.OnTxEnd(&ethtypes.Receipt{GasUsed: msg.GasLimit - leftoverGas}, endErr)
 		}
 	}
-	// Preserve OnTxEnd on other early returns.
-	defer finishTx()
+	// Early failures still incur tracer work, but have no EVM response.
+	defer func() {
+		if txEnded {
+			return
+		}
+		finishTx()
+		if ownsTxBoundary {
+			if cause := manager.ExecutionError(); cause != nil {
+				result.cause, err = cause, cause
+			}
+			result.tracerGas, result.tracerBudgetExceeded = manager.CollectExecutionGas(msg.GasLimit)
+		}
+	}()
 
 	sender := vm.AccountRef(msg.From)
 	contractCreation := msg.To == nil
@@ -478,13 +491,6 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 
 	upfrontGas, err := k.calculateUpfrontGas(ctx, msg, ethCfg, input.preGas, rules.IsPrague)
 	if err != nil {
-		// Give OnTxEnd the original error before checking the journal.
-		finishTx()
-		if ownsTxBoundary {
-			if cause := manager.ExecutionError(); cause != nil {
-				return messageResult{cause: cause}, cause
-			}
-		}
 		return messageResult{}, err
 	}
 	// Include ante work once in used gas and the refund cap, like intrinsic
@@ -494,6 +500,7 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 		vmCfg.Tracer.OnGasChange(msg.GasLimit, leftoverGas, tracing.GasChangeTxIntrinsicGas)
 	}
 
+	execSnapshot := stateDB.Snapshot()
 	// access list preparation is moved from ante handler to here, because it's needed when `ApplyMessage` is called
 	// under contexts where ante handlers are not run, for example `eth_call` and `eth_estimateGas`.
 	// If we're in a nested precompile scenario, then we don't want to prepare the stateDB a second time.
@@ -626,11 +633,12 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	restoreCodeReader()
 	restoreCodeReader = nil
 
-	result := messageResult{
+	result = messageResult{
 		response:        response,
 		rawEVMGas:       temporaryGasUsed,
 		executionRefund: executionRefund,
 	}
+	var rejectionErr error
 	if hasManager {
 		if cause := manager.ExecutionError(); cause != nil {
 			result.cause = cause
@@ -641,13 +649,35 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 				if vmErr == nil {
 					response.Ret = nil
 				}
-				return result, errorsmod.Wrap(cause, "EVM execution rejected")
+				rejectionErr = errorsmod.Wrap(cause, "EVM execution rejected")
 			}
 		}
+	}
+	if ownsTxBoundary {
+		// Settle after any refund reversal, outside the EVM refund cap. Nested
+		// calls share the root's global tracers and must not drain them early.
+		result.tracerGas, result.tracerBudgetExceeded = manager.CollectExecutionGas(msg.GasLimit - result.rawEVMGas)
+		response.GasUsed = max(response.GasUsed, result.rawEVMGas+result.tracerGas)
+		// Exceptional halts (e.g. INVALID) already burn the whole frame.
+		// Don't turn them into retryable gas shortfalls during estimation.
+		if result.tracerBudgetExceeded && rejectionErr == nil && (vmErr == nil || errors.Is(vmErr, vm.ErrExecutionReverted)) {
+			result.tracerOutOfGas = true
+			result.cause = nil
+			response.VmError = vm.ErrOutOfGas.Error()
+			response.Ret, response.Logs = nil, nil
+		}
+	}
+	// A caller may reuse this StateDB after a tracer rejects a successful call.
+	if vmErr == nil && (response.Failed() || rejectionErr != nil) {
+		stateDB.RevertToSnapshot(execSnapshot)
+	}
+	if rejectionErr != nil {
+		return result, rejectionErr
 	}
 
 	// The dirty states in `StateDB` is either committed or discarded after return.
 	if commit && !response.Failed() {
+		failureGas := maxUsedGas + min(result.tracerGas, msg.GasLimit-maxUsedGas)
 		// In a precompile context, flush without collapsing the cache stack.
 		if callFromPrecompile {
 			if err := stateDB.FlushToCacheCtx(); err != nil {
@@ -663,13 +693,13 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 				// stateDB refunds (fully refundable on internal calls) and
 				// repeat cheaply, since the failing commit discards the very
 				// state changes that earned the refund.
-				ctx.GasMeter().ConsumeGas(maxUsedGas, "apply evm message")
+				ctx.GasMeter().ConsumeGas(failureGas, "apply evm message")
 				return messageResult{}, errorsmod.Wrap(err, "failed to flush stateDB to cacheCtx")
 			}
 		} else {
 			if err := stateDB.Commit(); err != nil {
 				// See the comment on the FlushToCacheCtx error branch above.
-				ctx.GasMeter().ConsumeGas(maxUsedGas, "apply evm message")
+				ctx.GasMeter().ConsumeGas(failureGas, "apply evm message")
 				return messageResult{}, errorsmod.Wrap(err, "failed to commit stateDB")
 			}
 		}

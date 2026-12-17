@@ -44,6 +44,17 @@
 // simulation and replay, potentially multiple times per RPC request; they must
 // not assume that every invocation represents a newly accepted transaction.
 //
+// # Application tracer gas
+//
+// GlobalTracer.TakeExecutionGas returns and clears independently metered work.
+// Both global.Collector and FromHooks return zero by default. The root collects
+// gas after OnTxEnd and any FinalizeExecution, before commit and post-tx hooks.
+// Nested hooks share the root charge; independent views and internal calls
+// settle against their own caps. Base and session hooks do not report gas.
+//
+// Include failed work, but do not charge transferred gas again in PostTxProcessing.
+// Tracer and hook gas share the post-refund budget before the minimum charge.
+//
 // # Low-level APIs require explicit tracing setup
 //
 // ApplyMessage, ApplyMessageWithConfig, NewEVM, and NewEVMWithOverridePrecompiles

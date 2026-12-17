@@ -55,13 +55,13 @@ func (k Keeper) CallEVM(ctx sdk.Context, stateDB *statedb.StateDB, abi abi.ABI, 
 // Note: if you call this from a precompile context, ensure that
 // you use the existing stateDB.
 func (k Keeper) CallEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int) (_ *types.MsgEthereumTxResponse, err error) {
-	res, _, err := k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil, vmtracer.ModeInternal)
+	res, _, _, err := k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil, vmtracer.ModeInternal)
 	return res, err
 }
 
 // gasShortfall distinguishes an execution limited by gas from a Go error
 // returned alongside a partial (possibly out-of-gas) response.
-func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int, viewNonce *uint64, mode vmtracer.ExecutionMode) (_ *types.MsgEthereumTxResponse, gasShortfall bool, err error) {
+func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int, viewNonce *uint64, mode vmtracer.ExecutionMode) (_ *types.MsgEthereumTxResponse, gasShortfall bool, chargedGas uint64, err error) {
 	contractAddr := ""
 	if contract != nil {
 		contractAddr = contract.Hex()
@@ -92,7 +92,7 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 	} else {
 		nonce, err = k.accountKeeper.GetSequence(callCtx, from.Bytes())
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 	}
 
@@ -132,17 +132,27 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 		err = errorsmod.Wrapf(&domainRejectionError{execution.cause}, "%s: %s", res.VmError, types.ErrVMExecution)
 	}
 	if err != nil {
+		chargedGas = execution.tracerGas
 		if res != nil {
-			ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
+			chargedGas = res.GasUsed
 		}
-		return res, execution.isIntrinsicOrFloorGasShortfall(err), err
+		if chargedGas > 0 {
+			ctx.GasMeter().ConsumeGas(chargedGas, "apply evm message")
+		}
+		return res, execution.isIntrinsicOrFloorGasShortfall(err), chargedGas, err
 	}
 	if res.Failed() {
-		k.ResetGasMeterAndConsumeGas(ctx, ctx.GasMeter().Limit())
-		return res, res.VmError == vm.ErrOutOfGas.Error(), errorsmod.Wrap(types.ErrVMExecution, res.VmError)
+		if execution.tracerOutOfGas {
+			// Tracer settlement exhausted this call's cap, which may be
+			// smaller than the parent's remaining SDK budget.
+			ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
+		} else {
+			k.ResetGasMeterAndConsumeGas(ctx, ctx.GasMeter().Limit())
+		}
+		return res, res.VmError == vm.ErrOutOfGas.Error(), res.GasUsed, errorsmod.Wrap(types.ErrVMExecution, res.VmError)
 	}
 	ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
-	return res, false, nil
+	return res, false, res.GasUsed, nil
 }
 
 // CallEVMViewWithData performs an isolated, non-committing EVM call and caps the
@@ -170,13 +180,13 @@ func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contr
 		viewNonce = &nonce
 	}
 
-	res, gasShortfall, err := k.callEVMWithData(execCtx, stateDB, from, contract, data, false, false, new(big.Int).SetUint64(limit), viewNonce, vmtracer.ModeView)
+	res, gasShortfall, chargedGas, err := k.callEVMWithData(execCtx, stateDB, from, contract, data, false, false, new(big.Int).SetUint64(limit), viewNonce, vmtracer.ModeView)
 	if gasShortfall && limit == remainingGas {
 		ctx.GasMeter().ConsumeGas(remainingGas, "apply evm message")
 		return res, wrapViewOutOfGas(ctx, errorsmod.Wrap(sdkerrors.ErrOutOfGas, err.Error()))
 	}
-	if res != nil {
-		ctx.GasMeter().ConsumeGas(res.GasUsed, "apply evm message")
+	if chargedGas > 0 {
+		ctx.GasMeter().ConsumeGas(chargedGas, "apply evm message")
 	}
 	return res, err
 }

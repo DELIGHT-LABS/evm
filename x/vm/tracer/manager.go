@@ -34,8 +34,9 @@ type Manager struct {
 }
 
 type installedHooks struct {
-	id    uint64
-	hooks tracing.Hooks
+	id     uint64
+	hooks  tracing.Hooks
+	global GlobalTracer
 }
 
 // New creates a tracing manager. base is invoked before global and session
@@ -80,12 +81,9 @@ func (m *Manager) HasActiveCall() bool {
 	return m != nil && len(m.callDepths) > 0
 }
 
-func (m *Manager) install(tracer Tracer, session bool) func() {
-	if m == nil || tracer == nil {
-		return func() {}
-	}
-
-	if journal, ok := tracer.(Journal); ok {
+func (m *Manager) install(global GlobalTracer, hooks *tracing.Hooks) func() {
+	journal, isJournal := global.(Journal)
+	if isJournal {
 		if m.HasActiveCall() || m.journal != nil || journal.LastObservationID() != 0 {
 			m.LatchError(errors.New("execution journal must be installed once before execution"))
 			return func() {}
@@ -95,15 +93,15 @@ func (m *Manager) install(tracer Tracer, session bool) func() {
 		m.observationErr = nil
 	}
 
-	hooks := tracer.Hooks()
-	if hooks == nil {
-		return func() {}
+	session := global == nil
+	if !session {
+		hooks = global.Hooks()
 	}
 
 	m.nextID++
-	entry := installedHooks{
-		id:    m.nextID,
-		hooks: *hooks,
+	entry := installedHooks{id: m.nextID, global: global}
+	if hooks != nil {
+		entry.hooks = *hooks
 	}
 	if session {
 		m.sessions = append(m.sessions, entry)
@@ -119,7 +117,7 @@ func (m *Manager) install(tracer Tracer, session bool) func() {
 		}
 		closed = true
 		m.remove(entry.id, session)
-		if _, ok := tracer.(Journal); ok {
+		if isJournal {
 			m.journal = nil
 		}
 	}
@@ -136,6 +134,7 @@ func (m *Manager) remove(id uint64, session bool) {
 			continue
 		}
 		copy((*entries)[i:], (*entries)[i+1:])
+		(*entries)[len(*entries)-1] = installedHooks{}
 		*entries = (*entries)[:len(*entries)-1]
 		m.rebuild()
 		return
