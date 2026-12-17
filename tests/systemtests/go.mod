@@ -304,4 +304,4 @@ replace (
 	github.com/ethereum/go-ethereum => github.com/cosmos/go-ethereum v1.17.2-cosmos-0
 )
 
-replace github.com/cosmos/cosmos-sdk => github.com/DELIGHT-LABS/cosmos-sdk v0.54.6-0.20261215092452-a92789261d5a
+replace github.com/cosmos/cosmos-sdk => github.com/DELIGHT-LABS/cosmos-sdk v0.54.5-maroo

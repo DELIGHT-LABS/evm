@@ -372,7 +372,7 @@ require (
 replace (
 	// use cosmos fork of keyring
 	github.com/99designs/keyring => github.com/cosmos/keyring v1.2.0
-	github.com/cosmos/cosmos-sdk => github.com/DELIGHT-LABS/cosmos-sdk v0.54.6-0.20261215092452-a92789261d5a
+	github.com/cosmos/cosmos-sdk => github.com/DELIGHT-LABS/cosmos-sdk v0.54.5-maroo
 	github.com/cosmos/evm => ../
 	// use Cosmos geth fork
 	// branch: release/1.17
