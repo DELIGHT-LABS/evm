@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"errors"
 	"math/big"
 
 	"github.com/cosmos/evm/server/config"
@@ -12,22 +13,36 @@ import (
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
 
-// Keep view shortfalls distinct from the post-hook's own exhausted meter.
-type viewOutOfGasError struct{ error }
+// parentGasShortfall marks an internal EVM call or isolated view that ran out
+// of the enclosing caller's gas budget rather than an independent cap.
+type parentGasShortfall struct {
+	error
+	view       bool
+	estimating bool
+}
 
-func (e viewOutOfGasError) Unwrap() error { return e.error }
-func (e viewOutOfGasError) Cause() error  { return e.error }
+func (e parentGasShortfall) Unwrap() error { return e.error }
+func (e parentGasShortfall) Cause() error  { return e.error }
 
-func wrapViewOutOfGas(ctx sdk.Context, cause error) error {
-	allowViewGasRetry, estimating := viewGasRetryFromContext(ctx)
-	if !estimating {
-		return cause
-	}
-	err := viewOutOfGasError{cause}
-	if allowViewGasRetry {
+func wrapParentGasShortfall(ctx sdk.Context, cause error, view bool) error {
+	allowRetry, estimating := viewGasRetryFromContext(ctx)
+	err := parentGasShortfall{error: cause, view: view, estimating: estimating}
+	if estimating && allowRetry {
 		return types.NewEstimateGasBudgetError(err)
 	}
 	return err
+}
+
+func isParentViewOutOfGas(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch e := err.(type) {
+		case types.MultiErrorUnwrapper, types.RevertDataCarrier, *domainRejectionError:
+			return false
+		case parentGasShortfall:
+			return e.view && !e.estimating
+		}
+	}
+	return false
 }
 
 // RemainingEVMViewGas checks the budget before a caller performs metered SDK
@@ -35,7 +50,7 @@ func wrapViewOutOfGas(ctx sdk.Context, cause error) error {
 func RemainingEVMViewGas(ctx sdk.Context) (uint64, error) {
 	remaining := ctx.GasMeter().GasRemaining()
 	if remaining == 0 {
-		return 0, wrapViewOutOfGas(ctx, errorsmod.Wrap(sdkerrors.ErrOutOfGas, "no gas remaining for EVM view call"))
+		return 0, wrapParentGasShortfall(ctx, errorsmod.Wrap(sdkerrors.ErrOutOfGas, "no gas remaining for EVM view call"), true)
 	}
 	return remaining, nil
 }

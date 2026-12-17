@@ -660,7 +660,12 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 		response.GasUsed = max(response.GasUsed, result.rawEVMGas+result.tracerGas)
 		// Exceptional halts (e.g. INVALID) already burn the whole frame.
 		// Don't turn them into retryable gas shortfalls during estimation.
-		if result.tracerBudgetExceeded && rejectionErr == nil && (vmErr == nil || errors.Is(vmErr, vm.ErrExecutionReverted)) {
+		parentViewOOG := isParentViewOutOfGas(result.cause)
+		viewBudgetExhausted := parentViewOOG && (result.tracerBudgetExceeded || result.rawEVMGas+result.tracerGas >= msg.GasLimit)
+		if ((result.tracerBudgetExceeded && result.cause == nil) || viewBudgetExhausted) &&
+			(vmErr == nil || errors.Is(vmErr, vm.ErrExecutionReverted)) {
+			rejectionErr = nil
+			result.tracerBudgetExceeded = true
 			result.tracerOutOfGas = true
 			result.cause = nil
 			response.VmError = vm.ErrOutOfGas.Error()
