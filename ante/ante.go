@@ -72,8 +72,6 @@ func (options HandlerOptions) Validate() error {
 // transaction-level processing (e.g. fee payment, signature verification) before
 // being passed onto it's respective handler.
 func NewAnteHandler(options HandlerOptions) sdk.AnteHandler {
-<<<<<<< HEAD
-=======
 	// Construct once at startup: the SDK constructor writes the global fee recipient.
 	var txFeeChecker ante.TxFeeChecker
 	if options.DynamicFeeChecker {
@@ -85,7 +83,6 @@ func NewAnteHandler(options HandlerOptions) sdk.AnteHandler {
 		deduct = deduct.WithFeeRecipientModule(recipient)
 	}
 
->>>>>>> 728e157 (fix(ante): initialize fee deduction once for concurrent execution)
 	extensionOptionsEthereumTx := "/" + proto.MessageName(&types.ExtensionOptionsEthereumTx{})
 	extensionOptionsDynamicFeeTx := "/" + proto.MessageName(&antetypes.ExtensionOptionDynamicFeeTx{})
 	return func(
