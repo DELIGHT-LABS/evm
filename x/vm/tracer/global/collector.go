@@ -55,6 +55,7 @@ type txTraceCollector struct {
 	calls             []observationCall
 	activeFrames      []vmtracer.Observation
 	stack             []uint64
+	inputSlab         []byte
 	subscribers       []observationSubscriber
 	nextCall          uint64
 	nextObservationID uint64
@@ -92,6 +93,8 @@ const (
 	DefaultInputPrefixBytes = 4
 	ERC20InputPrefixBytes   = 100
 	MaxFullInputBytes       = 1 << 20
+
+	inputSlabChunkSize = 4096
 )
 
 var (
@@ -637,10 +640,27 @@ func (c *txTraceCollector) captureCallInput(depth int, typ byte, from, to common
 		len(input) <= MaxFullInputBytes:
 		return bytes.Clone(input), inputDigest, hasInputDigest
 	case isERC20Call:
-		return bytes.Clone(input[:min(len(input), ERC20InputPrefixBytes)]), inputDigest, hasInputDigest
+		return c.copySmallInput(input[:min(len(input), ERC20InputPrefixBytes)]), inputDigest, hasInputDigest
 	default:
-		return bytes.Clone(input[:min(len(input), DefaultInputPrefixBytes)]), inputDigest, hasInputDigest
+		return c.copySmallInput(input[:min(len(input), DefaultInputPrefixBytes)]), inputDigest, hasInputDigest
 	}
+}
+
+func (c *txTraceCollector) copySmallInput(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	n := len(src)
+	if n == 0 {
+		return []byte{}
+	}
+	if len(c.inputSlab) < n {
+		c.inputSlab = make([]byte, inputSlabChunkSize)
+	}
+	out := c.inputSlab[:n:n]
+	copy(out, src)
+	c.inputSlab = c.inputSlab[n:]
+	return out
 }
 
 func captureLog(log *ethtypes.Log) vmtracer.Observation {
