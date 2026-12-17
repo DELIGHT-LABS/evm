@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -644,6 +645,21 @@ func TestSimulationPreExecution(t *testing.T) {
 	require.NoError(t, f.client.Call(&output, "eth_call", args, f.height, overrides))
 	require.Zero(t, f.keeper.GetNonce(f.ctx, sender))
 	require.True(t, f.keeper.GetBalance(f.ctx, sender).IsZero())
+}
+
+func TestMuxTraceInterruptsJSResult(t *testing.T) {
+	f := newCallRPCFixture(t)
+	// Bound the loop even if a lock around the mux prevents Stop from running.
+	js := `{fault:function(){}, result:function(){var end=Date.now()+3000; while(Date.now()<end){} return 1;}}`
+	config := map[string]any{
+		"tracer": "muxTracer", "timeout": "100ms",
+		"tracerConfig": map[string]any{"callTracer": struct{}{}, js: struct{}{}},
+	}
+	var out map[string]any
+	start := time.Now()
+	err := f.client.Call(&out, "debug_traceCall", vmtypes.TransactionArgs{To: &f.target}, f.height, config)
+	require.ErrorContains(t, err, "execution timeout")
+	require.Less(t, time.Since(start), 2*time.Second)
 }
 
 func TestSimulationTracerGas(t *testing.T) {
