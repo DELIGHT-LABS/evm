@@ -144,6 +144,56 @@ func TestCollectorErrorsAreSeparateFromEnforcement(t *testing.T) {
 	require.ErrorIs(t, c.Error(), rejection)
 }
 
+func TestCollectorObservationBudgetNilReceiver(t *testing.T) {
+	var c *txTraceCollector
+	require.Zero(t, c.ObservationBudget())
+}
+
+func TestCollectorObservationBudgetBoundary(t *testing.T) {
+	const budget = 2
+	for _, name := range []string{"passive", "policy observer"} {
+		t.Run(name, func(t *testing.T) {
+			// Setup: Use the same explicit cap for passive and policy collection.
+			_, c := rawManager(t, budget)
+			var observed []uint64
+			if name == "policy observer" {
+				unsubscribe, err := c.Observe(func(event vmtracer.Observation) error {
+					observed = append(observed, event.ObservationID)
+					return nil
+				})
+				require.NoError(t, err)
+				// Cleanup: Remove the policy observer after this subtest.
+				t.Cleanup(unsubscribe)
+			}
+
+			// Test: Fill the journal exactly to its configured cap.
+			for i := 0; i < budget; i++ {
+				c.Hooks().OnLog(&ethtypes.Log{})
+			}
+			atLimit := c.Observations()
+
+			// Assertion: Reaching the cap preserves every record and raises no error.
+			require.Equal(t, uint64(budget), c.ObservationBudget())
+			require.Len(t, atLimit, budget)
+			require.NoError(t, c.Error())
+			require.NoError(t, c.ExecutionError())
+
+			// Test: Submit one observation beyond the cap.
+			c.Hooks().OnLog(&ethtypes.Log{})
+
+			// Assertion: Overflow preserves the journal and rejects execution only with a policy observer.
+			require.Equal(t, atLimit, c.Observations())
+			require.ErrorContains(t, c.Error(), "raw observation budget exceeded")
+			if name == "policy observer" {
+				require.ErrorContains(t, c.ExecutionError(), "raw observation budget exceeded")
+				require.Equal(t, []uint64{1, 2}, observed)
+			} else {
+				require.NoError(t, c.ExecutionError())
+			}
+		})
+	}
+}
+
 func nativeRecords(events []vmtracer.Observation) []vmtracer.Observation {
 	var out []vmtracer.Observation
 	for _, e := range events {
