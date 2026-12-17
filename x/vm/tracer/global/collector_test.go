@@ -506,13 +506,37 @@ func TestSingleSubscriberSnapshotSemantics(t *testing.T) {
 	require.Equal(t, 1, secondCalls)
 }
 
-func TestSkipBalanceChanges(t *testing.T) {
+func TestSkipBalanceChangesAndInputSlabIsolation(t *testing.T) {
 	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{
 		StreamOnly:         true,
 		SkipBalanceChanges: true,
 	})
 	require.NoError(t, err)
+	c.SetCodeReader(func(common.Address) []byte { return nil })
 	require.Nil(t, c.Hooks().OnBalanceChange)
+
+	var inputs [][]byte
+	_, err = c.Observe(func(e vmtracer.Observation) error {
+		if e.Kind == vmtracer.CallEnter {
+			inputs = append(inputs, e.Input)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	a := []byte{0x11, 0x22, 0x33, 0x44, 0x55}
+	b := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	hooks := c.Hooks()
+	hooks.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, a, 100, nil)
+	hooks.OnEnter(1, byte(vm.CALL), common.Address{}, common.Address{}, b, 100, nil)
+	hooks.OnExit(1, nil, 50, nil, false)
+	hooks.OnExit(0, nil, 50, nil, false)
+
+	require.Len(t, inputs, 2)
+	// Appending to the first 3-index slab slice must not corrupt the second slice.
+	extended := append(inputs[0], 0xff)
+	require.Equal(t, []byte{0x11, 0x22, 0x33, 0x44, 0xff}, extended)
+	require.Equal(t, []byte{0xaa, 0xbb, 0xcc, 0xdd}, inputs[1])
 }
 
 func BenchmarkCollectorEmit(b *testing.B) {
