@@ -3,10 +3,15 @@ package keeper
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"math/big"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
@@ -19,6 +24,69 @@ import (
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdktestutil "github.com/cosmos/cosmos-sdk/testutil"
 )
+
+func TestQueryTraceCancellation(t *testing.T) {
+	require.NoError(t, types.SetChainConfig(nil))
+	t.Cleanup(types.NewEVMConfigurator().ResetTestConfig)
+	ctx := sdktestutil.DefaultContext(storetypes.NewKVStoreKey("evm"), storetypes.NewTransientStoreKey("transient"))
+	candidate := &txCandidateResult{
+		messageResult: messageResult{response: &types.MsgEthereumTxResponse{}},
+		receipt:       &ethtypes.Receipt{},
+	}
+	for _, tc := range []struct {
+		name, config string
+		hasCall      bool
+	}{
+		{"", "", false},
+		{"4byteTracer", "", false},
+		{"callTracer", "", true},
+		{"muxTracer", `{"muxTracer":{"callTracer":{}}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(ctx.Context())
+			defer cancel()
+			trace, err := (&Keeper{}).prepareQueryTrace(ctx.WithContext(parent), txCandidateInput{}, &types.TraceConfig{
+				Tracer: tc.name, TracerJsonConfig: tc.config,
+			})
+			require.NoError(t, err)
+			defer trace.close(nil)
+			if tc.hasCall {
+				trace.deferred.hooks.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 100, new(big.Int))
+			}
+			result := trace.tracer.GetResult
+			trace.tracer.GetResult = func() (json.RawMessage, error) {
+				cancel()
+				// Read the native result concurrently with the cancellation watcher.
+				return result()
+			}
+			raw, err := trace.result(candidate, nil)
+			require.ErrorContains(t, err, context.Canceled.Error())
+			require.Empty(t, raw)
+			require.Eventually(t, func() bool {
+				_, err := result()
+				return errors.Is(err, context.Canceled)
+			}, time.Second, time.Millisecond)
+		})
+		if !tc.hasCall {
+			continue
+		}
+		t.Run(tc.name+"/cancel before enter", func(t *testing.T) {
+			parent, cancel := context.WithCancel(ctx.Context())
+			defer cancel()
+			trace, err := (&Keeper{}).prepareQueryTrace(ctx.WithContext(parent), txCandidateInput{}, &types.TraceConfig{
+				Tracer: tc.name, TracerJsonConfig: tc.config,
+			})
+			require.NoError(t, err)
+			defer trace.close(nil)
+			cancel()
+			trace.tracer.Stop(parent.Err())
+			trace.deferred.hooks.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 100, new(big.Int))
+			trace.deferred.hooks.OnTxEnd(candidate.receipt, nil)
+			_, err = trace.result(candidate, nil)
+			require.ErrorContains(t, err, context.Canceled.Error())
+		})
+	}
+}
 
 func TestNativeConfigValidationSkipsJSInMux(t *testing.T) {
 	require.NoError(t, types.SetChainConfig(nil))

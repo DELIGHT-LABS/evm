@@ -70,6 +70,7 @@ func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, trac
 			Limit: int(traceConfig.Limit), Overrides: chainOverrides,
 		})
 		evmTracer = &tracers.Tracer{Hooks: log.Hooks(), GetResult: log.GetResult, Stop: log.Stop}
+		synchronizeNativeTracer(evmTracer)
 	} else {
 		factory := queryTracerFactory{
 			context: &tracers.Context{
@@ -153,14 +154,20 @@ func (t *queryTrace) start() {
 			if t.closed.Load() {
 				return
 			}
-			err := t.deadline.Err()
-			if errors.Is(err, context.DeadlineExceeded) {
-				stop(errors.New("execution timeout"))
-				return
-			}
-			stop(err)
+			stop(t.deadlineError())
 		}
 	}()
+}
+
+func (t *queryTrace) deadlineError() error {
+	if t.deadline == nil {
+		return nil
+	}
+	err := t.deadline.Err()
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("execution timeout")
+	}
+	return err
 }
 
 func (t *queryTrace) close(err error) {
@@ -178,6 +185,9 @@ func (t *queryTrace) close(err error) {
 func (t *queryTrace) result(candidate *txCandidateResult, finalState *statedb.StateDB) (json.RawMessage, error) {
 	var resultState tracing.StateDB = finalState
 	if t.prestateDiff != nil {
+		if err := t.deadlineError(); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
 		var err error
 		resultState, err = t.prestateDiff.Finish(finalState, candidate.traceOverrides)
 		if err != nil {
@@ -192,8 +202,15 @@ func (t *queryTrace) result(candidate *txCandidateResult, finalState *statedb.St
 	case vm.ErrOutOfGas.Error():
 		finalErr = vm.ErrOutOfGas
 	}
+	// An interrupted callTracer may never have recorded the root frame.
+	if err := t.deadlineError(); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 	t.deferred.finish(finalErr, output, candidate.receipt, resultState)
 	result, err := t.tracer.GetResult()
+	if stopped := t.deadlineError(); stopped != nil {
+		return nil, status.Error(codes.Internal, stopped.Error())
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

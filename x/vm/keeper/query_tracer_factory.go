@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"encoding/json"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/native"
@@ -25,6 +26,9 @@ func (f *queryTracerFactory) newTracer(name string, config json.RawMessage) (*tr
 	if err != nil {
 		return nil, err
 	}
+	if !tracers.DefaultDirectory.IsJS(name) {
+		synchronizeNativeTracer(tracer)
+	}
 	switch name {
 	case "callTracerLegacy":
 		finalizeLegacyCallTrace(tracer)
@@ -40,6 +44,26 @@ func (f *queryTracerFactory) newTracer(name string, config json.RawMessage) (*tr
 		}
 	}
 	return tracer, nil
+}
+
+// Geth native tracers share an interruption error between Stop and GetResult.
+// Lock only the leaf so a mux can still interrupt a running JS result callback.
+func synchronizeNativeTracer(tracer *tracers.Tracer) {
+	stop, getResult := tracer.Stop, tracer.GetResult
+	if stop == nil {
+		return
+	}
+	var mu sync.Mutex
+	tracer.Stop = func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		stop(err)
+	}
+	tracer.GetResult = func() (json.RawMessage, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return getResult()
+	}
 }
 
 // ValidateNativeTracerConfig checks historical requests before replay. Walk mux
