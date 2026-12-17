@@ -3,7 +3,7 @@ module github.com/cosmos/evm/tests/speedtest
 go 1.25.9
 
 replace (
-	github.com/cosmos/cosmos-sdk => github.com/DELIGHT-LABS/cosmos-sdk v0.54.6-0.20261215092452-a92789261d5a
+	github.com/cosmos/cosmos-sdk => github.com/DELIGHT-LABS/cosmos-sdk v0.54.5-maroo
 	github.com/cosmos/evm => ../../
 	github.com/cosmos/evm/evmd => ../../evmd
 	// use Cosmos geth fork

@@ -55,8 +55,8 @@ github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c h1:udKWzYgxTojEK
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c/go.mod h1:xomTg63KZ2rFqZQzSB4Vz2SUXa1BpHTVz9L5PTmPC4E=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
 github.com/BurntSushi/xgb v0.0.0-20160522181843-27f122750802/go.mod h1:IVnqGOEym/WlBOVXweHU+Q+/VP0lqqI8lqeDx9IjBqo=
-github.com/DELIGHT-LABS/cosmos-sdk v0.54.6-0.20261215092452-a92789261d5a h1:UyNruvXu529yrisb5BMmfxkjpPdByiBJtyRVfWeByTo=
-github.com/DELIGHT-LABS/cosmos-sdk v0.54.6-0.20261215092452-a92789261d5a/go.mod h1:B/vxo8jp7mDsh4hIrgyd/VJaC2Bf1BjAX9PtnTPHP/4=
+github.com/DELIGHT-LABS/cosmos-sdk v0.54.5-maroo h1:8+IwJVSG1m6H/ma9OQLlXflV4Q/Q/B8v0oRPtD41GLQ=
+github.com/DELIGHT-LABS/cosmos-sdk v0.54.5-maroo/go.mod h1:B/vxo8jp7mDsh4hIrgyd/VJaC2Bf1BjAX9PtnTPHP/4=
 github.com/DataDog/datadog-go v3.2.0+incompatible/go.mod h1:LButxg5PwREeZtORoXG3tL4fMGNddJ+vMq1mwgfaqoQ=
 github.com/DataDog/datadog-go v4.8.3+incompatible h1:fNGaYSuObuQb5nzeTQqowRAd9bpDIRRV4/gUtIBjh8Q=
 github.com/DataDog/datadog-go v4.8.3+incompatible/go.mod h1:LButxg5PwREeZtORoXG3tL4fMGNddJ+vMq1mwgfaqoQ=
