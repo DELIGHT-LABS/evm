@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdktestutil "github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
 
 func TestCalculateChargedGas(t *testing.T) {
@@ -93,6 +95,34 @@ func TestCalculateChargedGas(t *testing.T) {
 }
 
 func TestExecutePostTxHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         error
+		chargeLimit bool
+	}{
+		{"direct OOG", sdkerrors.ErrOutOfGas, true},
+		{"wrapped OOG", fmt.Errorf("hook: %w", sdkerrors.ErrOutOfGas), true},
+		{"wrapped join", fmt.Errorf("hook: %w", errors.Join(sdkerrors.ErrOutOfGas, errors.New("storage unavailable"))), false},
+		{"estimate view shortfall", fmt.Errorf("hook: %w", parentGasShortfall{error: sdkerrors.ErrOutOfGas, view: true, estimating: true}), false},
+		{"delivery parent shortfall", fmt.Errorf("hook: %w", parentGasShortfall{error: errors.New("out of gas")}), true},
+		{"inner rejection", &domainRejectionError{sdkerrors.ErrOutOfGas}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			used, oog, err := executePostTxHooks(sdk.Context{}, 100, func(ctx sdk.Context) error {
+				ctx.GasMeter().ConsumeGas(10, "hook work")
+				return tc.err
+			})
+			require.Equal(t, tc.chargeLimit, oog)
+			if tc.chargeLimit {
+				require.NoError(t, err)
+				require.EqualValues(t, 100, used)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+				require.EqualValues(t, 10, used)
+			}
+		})
+	}
+
 	t.Run("standard KV read and write gas is included", func(t *testing.T) {
 		key := storetypes.NewKVStoreKey("hook-gas")
 		transientKey := storetypes.NewTransientStoreKey("hook-gas-transient")

@@ -173,6 +173,7 @@ func (md MonoDecorator) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, ne
 
 	from := ethMsg.GetFrom()
 	fromAddr := common.BytesToAddress(from)
+	ctx = evmkeeper.ObserveDeliveryAnte(ctx, ethMsg, decUtils.BaseFee)
 
 	// 6. account balance verification
 	// We get the account with the balance from the EVM keeper because it is
@@ -204,7 +205,7 @@ func (md MonoDecorator) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, ne
 	}
 
 	// 8. gas consumption
-	msgFees, err := evmkeeper.VerifyFee(
+	msgFees, err := evmkeeper.VerifyFeeWithPreExecutionGas(
 		ethTx,
 		evmDenom,
 		decUtils.BaseFee,
@@ -212,6 +213,7 @@ func (md MonoDecorator) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, ne
 		decUtils.Rules.IsIstanbul,
 		decUtils.Rules.IsShanghai,
 		ctx.IsCheckTx(),
+		evmkeeper.PreExecutionGasFromContext(ctx),
 	)
 	if err != nil {
 		return ctx, err

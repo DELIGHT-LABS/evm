@@ -162,7 +162,7 @@ func TestQueryMissingRecordSuccessMatchesUpstream(t *testing.T) {
 					require.Nil(t, got)
 					require.Error(t, err)
 					revert := cmn.NewRevertWithSolidityError(ABI, cmn.SolidityErrQueryFailed, tc.method, scenario.err.Error())
-					require.Equal(t, revert.(cmn.RevertDataCarrier).RevertData(), err.(cmn.RevertDataCarrier).RevertData())
+					require.Equal(t, revert.(vmtypes.RevertDataCarrier).RevertData(), err.(vmtypes.RevertDataCarrier).RevertData())
 				})
 			}
 			// Approved terminal preservation still precedes even a matching message.
@@ -184,7 +184,7 @@ func TestAmbiguousQueryStatusRemainsQueryFailed(t *testing.T) {
 	method := methodPointer(DelegationMethod)
 	_, err := p.Delegation(testContext(), nil, method, []interface{}{caller, validator})
 	require.Error(t, err)
-	require.Equal(t, stakingErrorSelector(cmn.SolidityErrQueryFailed), err.(cmn.RevertDataCarrier).RevertData()[:4])
+	require.Equal(t, stakingErrorSelector(cmn.SolidityErrQueryFailed), err.(vmtypes.RevertDataCarrier).RevertData()[:4])
 }
 
 func TestCancelUnbondingNotFoundExactSelectorIndependentOfMessage(t *testing.T) {
@@ -197,13 +197,13 @@ func TestCancelUnbondingNotFoundExactSelectorIndependentOfMessage(t *testing.T) 
 		p := testStakingPrecompile(nil, &msgServerStub{err: status.Error(codes.NotFound, message)})
 		_, err := p.CancelUnbondingDelegation(testContext(), contract, nil, methodPointer(CancelUnbondingDelegationMethod), args)
 		require.Error(t, err)
-		require.Equal(t, []byte{0x46, 0x41, 0xdb, 0x46}, err.(cmn.RevertDataCarrier).RevertData())
+		require.Equal(t, []byte{0x46, 0x41, 0xdb, 0x46}, err.(vmtypes.RevertDataCarrier).RevertData())
 	}
 
 	p := testStakingPrecompile(nil, &msgServerStub{err: sdkerrors.ErrNotFound.Wrap("registered text changed")})
 	_, err := p.CancelUnbondingDelegation(testContext(), contract, nil, methodPointer(CancelUnbondingDelegationMethod), args)
 	require.Error(t, err)
-	require.Equal(t, []byte{0x76, 0x58, 0x16, 0xdd}, err.(cmn.RevertDataCarrier).RevertData())
+	require.Equal(t, []byte{0x76, 0x58, 0x16, 0xdd}, err.(vmtypes.RevertDataCarrier).RevertData())
 }
 
 func TestCancelUnbondingRegisteredSentinelIsNotGRPCDisposition(t *testing.T) {
@@ -220,8 +220,8 @@ func TestCancelUnbondingRegisteredSentinelIsNotGRPCDisposition(t *testing.T) {
 		_, err := p.CancelUnbondingDelegation(testContext(), contract, nil, methodPointer(CancelUnbondingDelegationMethod), args)
 		require.Error(t, err)
 		expected := cmn.NewRevertWithSolidityError(ABI, cmn.SolidityErrUnmappedCosmosError, stakingtypes.ModuleName, uint32(26))
-		require.Equal(t, expected.(cmn.RevertDataCarrier).RevertData(), err.(cmn.RevertDataCarrier).RevertData())
-		require.NotEqual(t, []byte{0x46, 0x41, 0xdb, 0x46}, err.(cmn.RevertDataCarrier).RevertData()[:4])
+		require.Equal(t, expected.(vmtypes.RevertDataCarrier).RevertData(), err.(vmtypes.RevertDataCarrier).RevertData())
+		require.NotEqual(t, []byte{0x46, 0x41, 0xdb, 0x46}, err.(vmtypes.RevertDataCarrier).RevertData()[:4])
 	}
 }
 
@@ -233,7 +233,7 @@ func TestDelegateRegisteredErrorUsesConcreteSelector(t *testing.T) {
 		p := testStakingPrecompile(nil, &msgServerStub{err: returned})
 		_, err := p.Delegate(testContext(), contract, nil, methodPointer(DelegateMethod), []interface{}{caller, validator, big.NewInt(1)})
 		require.Error(t, err)
-		require.Equal(t, stakingErrorSelector(SolidityErrStakingValidatorNotFound), err.(cmn.RevertDataCarrier).RevertData())
+		require.Equal(t, stakingErrorSelector(SolidityErrStakingValidatorNotFound), err.(vmtypes.RevertDataCarrier).RevertData())
 	}
 }
 
@@ -306,7 +306,7 @@ func TestStakingMsgGRPCPolicyScope(t *testing.T) {
 			}
 			expected := cmn.NewRevertWithSolidityError(ABI, cmn.SolidityErrMsgServerFailed, tc.method, tc.err.Error())
 			require.Error(t, actual)
-			require.Equal(t, expected.(cmn.RevertDataCarrier).RevertData(), actual.(cmn.RevertDataCarrier).RevertData())
+			require.Equal(t, expected.(vmtypes.RevertDataCarrier).RevertData(), actual.(vmtypes.RevertDataCarrier).RevertData())
 		})
 	}
 }

@@ -25,6 +25,15 @@
 //     sequential top-level calls receive separate managers.
 //   - CallEVMViewWithData for isolated, non-committing reads. These
 //     calls use an independent manager, not the parent's session tracers.
+//     A policy observer can pass keeper.WithEVMViewState(callbackCtx, live)
+//     to its existing getters, where live is the *statedb.StateDB received at
+//     OnTxStart. EVM reads see the current frame's accounts, code and slots.
+//     Native keepers read the callback's SDK branch; opening the view does
+//     not flush pending EVM balances into it. The binding is synchronous and
+//     is not inherited. This is not STATICCALL: view writes are discarded.
+//     Pass nil for the gas cap unless the getter has its own independent limit.
+//     Only parent-limited view shortfalls are retryable below the estimate's upper bound.
+//     Before metered SDK setup, getters can check keeper.RemainingEVMViewGas.
 //   - EthCall, EstimateGas, TraceCall, TraceTx, and TraceBlock for query and debug
 //     execution. Gas-estimation candidates and replayed transactions each get
 //     their own manager. Debug tracers are preserved as the manager's base hooks.
@@ -34,6 +43,17 @@
 // application's tracers to those managed executions. Factories also run during
 // simulation and replay, potentially multiple times per RPC request; they must
 // not assume that every invocation represents a newly accepted transaction.
+//
+// # Application tracer gas
+//
+// GlobalTracer.TakeExecutionGas returns and clears independently metered work.
+// Both global.Collector and FromHooks return zero by default. The root collects
+// gas after OnTxEnd and any FinalizeExecution, before commit and post-tx hooks.
+// Nested hooks share the root charge; independent views and internal calls
+// settle against their own caps. Base and session hooks do not report gas.
+//
+// Include failed work, but do not charge transferred gas again in PostTxProcessing.
+// Tracer and hook gas share the post-refund budget before the minimum charge.
 //
 // # Low-level APIs require explicit tracing setup
 //

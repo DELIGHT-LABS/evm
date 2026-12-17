@@ -16,8 +16,12 @@ func (m *Manager) InstallSession(tracer Tracer) (func(), error) {
 	if _, ok := tracer.(Journal); ok {
 		return func() {}, errors.New("session cannot install an execution journal; use session.Begin")
 	}
-	if tracer.Hooks() == nil {
+	if _, ok := tracer.(GlobalTracer); ok {
+		return func() {}, errors.New("session cannot install a global tracer")
+	}
+	hooks := tracer.Hooks()
+	if hooks == nil {
 		return func() {}, errors.New("session requires tracer hooks")
 	}
-	return m.install(tracer, true), nil
+	return m.install(nil, hooks), nil
 }

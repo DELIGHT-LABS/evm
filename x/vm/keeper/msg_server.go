@@ -58,6 +58,9 @@ func (k *Keeper) EthereumTx(goCtx context.Context, msg *types.MsgEthereumTx) (_ 
 	}
 
 	defer func() {
+		if ctx.IsReplay() {
+			return
+		}
 		telemetry.IncrCounterWithLabels(
 			[]string{"tx", "msg", "ethereum_tx", "total"},
 			1,

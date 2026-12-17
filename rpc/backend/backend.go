@@ -198,6 +198,7 @@ type Backend struct {
 	Indexer             servertypes.EVMTxIndexer
 	ProcessBlocker      ProcessBlocker
 	Mempool             Mempool
+	ReplayApp           ReplayApp
 }
 
 // Opt is a function type that configures the backend.
@@ -219,8 +220,12 @@ func NewBackend(
 	clientCtx client.Context,
 	indexer servertypes.EVMTxIndexer,
 	mempool Mempool,
+	replayApp ReplayApp,
 	opts ...Opt,
 ) *Backend {
+	if replayApp == nil {
+		panic("backend requires a replay app")
+	}
 	appConf, err := config.GetConfig(ctx.Viper)
 	if err != nil {
 		panic(err)
@@ -240,6 +245,7 @@ func NewBackend(
 		AllowUnprotectedTxs: false,
 		Indexer:             indexer,
 		Mempool:             mempool,
+		ReplayApp:           replayApp,
 		Logger:              log.NewNopLogger(),
 	}
 
