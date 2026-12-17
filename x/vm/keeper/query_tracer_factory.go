@@ -112,6 +112,9 @@ func (f *queryTracerFactory) newMux(config json.RawMessage) (*tracers.Tracer, er
 			return nil, err
 		}
 		names = append(names, name)
+		if child.Stop == nil {
+			child.Stop = func(error) {}
+		}
 		children = append(children, child)
 	}
 	return native.NewMuxTracer(names, children)
