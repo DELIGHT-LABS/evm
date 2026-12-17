@@ -1,6 +1,7 @@
 package statedb_test
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -91,7 +92,10 @@ func TestStateDBObservationsPreserveRevertedFacts(t *testing.T) {
 	require.Equal(t, vmtracer.Log, facts[4].Kind)
 	require.Equal(t, uint64(1), facts[4].CallID)
 	require.True(t, facts[4].Status.Reverted)
+	expectedDigest := sha256.Sum256([]byte{7})
 	log.Data[0] = 99
-	require.Equal(t, byte(7), facts[4].Log.Data[0])
+	require.Nil(t, facts[4].Log.Data)
+	require.True(t, facts[4].HasLogDataDigest)
+	require.Equal(t, expectedDigest, facts[4].LogDataDigest)
 	require.NoError(t, manager.ExecutionError())
 }

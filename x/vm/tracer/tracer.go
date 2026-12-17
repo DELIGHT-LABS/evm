@@ -60,12 +60,16 @@ type Observation struct {
 	CodeAddress      common.Address
 	CodeAddressKnown bool
 	Input            []byte
+	InputDigest      [32]byte
+	HasInputDigest   bool
 	Value            *big.Int
 	Output           []byte
 	Gas              uint64
 	Err              error
 	Reverted         bool
 	Log              *ethtypes.Log
+	LogDataDigest    [32]byte
+	HasLogDataDigest bool
 	PreviousBalance  *big.Int
 	CurrentBalance   *big.Int
 	BalanceReason    tracing.BalanceChangeReason
