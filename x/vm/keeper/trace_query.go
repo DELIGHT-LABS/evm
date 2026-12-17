@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -32,6 +33,8 @@ type queryTrace struct {
 	prestateDiff *prestate.Diff
 	deadline     context.Context
 	cancel       context.CancelFunc
+	done         chan struct{}
+	closed       atomic.Bool
 	span         trace.Span
 }
 
@@ -113,6 +116,7 @@ func (k *Keeper) prepareQueryTrace(ctx sdk.Context, input txCandidateInput, trac
 		prestateDiff: prestateDiff,
 		deadline:     deadline,
 		cancel:       cancel,
+		done:         make(chan struct{}),
 		span:         span,
 	}
 	prepared.start()
@@ -134,20 +138,41 @@ func ParseTraceTimeout(value string) (time.Duration, error) {
 	return timeout, nil
 }
 
-// start watches the timeout using the prepared tracer's final Stop callback.
+// start watches the timeout and request cancellation using the prepared
+// tracer's final Stop callback.
 func (t *queryTrace) start() {
 	stop := t.tracer.Stop
+	if stop == nil {
+		return
+	}
 	go func() {
-		<-t.deadline.Done()
-		if errors.Is(t.deadline.Err(), context.DeadlineExceeded) {
-			stop(errors.New("execution timeout"))
+		select {
+		case <-t.done:
+			return
+		case <-t.deadline.Done():
+			if t.closed.Load() {
+				return
+			}
+			err := t.deadline.Err()
+			if errors.Is(err, context.DeadlineExceeded) {
+				stop(errors.New("execution timeout"))
+				return
+			}
+			stop(err)
 		}
 	}()
 }
 
 func (t *queryTrace) close(err error) {
-	t.cancel()
-	evmtrace.EndSpanErr(t.span, err)
+	if t.closed.CompareAndSwap(false, true) && t.done != nil {
+		close(t.done)
+	}
+	if t.cancel != nil {
+		t.cancel()
+	}
+	if t.span != nil {
+		evmtrace.EndSpanErr(t.span, err)
+	}
 }
 
 func (t *queryTrace) result(candidate *txCandidateResult, finalState *statedb.StateDB) (json.RawMessage, error) {
