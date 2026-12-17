@@ -103,7 +103,8 @@ func TestExecutePostTxHooks(t *testing.T) {
 		{"direct OOG", sdkerrors.ErrOutOfGas, true},
 		{"wrapped OOG", fmt.Errorf("hook: %w", sdkerrors.ErrOutOfGas), true},
 		{"wrapped join", fmt.Errorf("hook: %w", errors.Join(sdkerrors.ErrOutOfGas, errors.New("storage unavailable"))), false},
-		{"view limit", fmt.Errorf("hook: %w", viewOutOfGasError{sdkerrors.ErrOutOfGas}), false},
+		{"estimate view shortfall", fmt.Errorf("hook: %w", parentGasShortfall{error: sdkerrors.ErrOutOfGas, view: true, estimating: true}), false},
+		{"delivery parent shortfall", fmt.Errorf("hook: %w", parentGasShortfall{error: errors.New("out of gas")}), true},
 		{"inner rejection", &domainRejectionError{sdkerrors.ErrOutOfGas}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

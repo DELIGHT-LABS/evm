@@ -32,6 +32,7 @@ import (
 	"github.com/cosmos/evm/testutil/constants"
 	"github.com/cosmos/evm/testutil/integration/evm/network"
 	feemarkettypes "github.com/cosmos/evm/x/feemarket/types"
+	"github.com/cosmos/evm/x/vm/statedb"
 	vmtracer "github.com/cosmos/evm/x/vm/tracer"
 	vmglobal "github.com/cosmos/evm/x/vm/tracer/global"
 	vmtypes "github.com/cosmos/evm/x/vm/types"
@@ -41,6 +42,7 @@ import (
 
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	"github.com/cosmos/cosmos-sdk/client"
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
@@ -54,6 +56,164 @@ func (h deliveryPostHook) PostTxProcessing(ctx sdk.Context, _ common.Address, _ 
 
 func (h deliveryPostHook) EstimatePostTxProcessing(ctx sdk.Context, sender common.Address, msg core.Message, receipt *ethtypes.Receipt) error {
 	return h.PostTxProcessing(ctx, sender, msg, receipt)
+}
+
+func deliveryBackend(t *testing.T, nw *network.UnitTestNetwork, txBytes []byte, finalized *abci.ResponseFinalizeBlock, indexed bool) *backend.Backend {
+	t.Helper()
+	height := nw.App.LastBlockHeight()
+	block := &cmttypes.Block{
+		Header: cmttypes.Header{Height: height},
+		Data:   cmttypes.Data{Txs: cmttypes.Txs{txBytes}},
+	}
+	encoding := nw.GetEncodingConfig()
+	clientCtx := client.Context{}.WithTxConfig(encoding.TxConfig).WithCodec(encoding.Codec)
+	db := dbm.NewMemDB()
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	logger := log.NewNopLogger()
+	txIndexer := indexer.NewKVIndexer(db, logger, clientCtx)
+	require.NoError(t, txIndexer.IndexBlock(block, finalized.TxResults))
+	b := &backend.Backend{ClientCtx: clientCtx, Indexer: txIndexer, Logger: logger}
+	if indexed {
+		// Only the Comet transport is stubbed; use the actual finalized result and index.
+		comet := mocks.NewClient(t)
+		comet.On("Block", mock.Anything, &height).Return(&cmtrpctypes.ResultBlock{Block: block}, nil).Once()
+		comet.On("BlockResults", mock.Anything, &height).Return(&cmtrpctypes.ResultBlockResults{
+			Height: height, TxsResults: finalized.TxResults, FinalizeBlockEvents: finalized.Events,
+		}, nil).Once()
+		b.RPCClient = comet
+		b.QueryClient = &rpctypes.QueryClient{QueryClient: nw.GetEvmClient()}
+	}
+	return b
+}
+
+func TestParentGasDelivery(t *testing.T) {
+	const price = 1_000_000_000
+	target, reader := common.HexToAddress("0x1234"), common.HexToAddress("0x4321")
+	for _, tc := range []struct {
+		name     string
+		gas      uint64
+		rejected bool
+	}{
+		{"FinalizeExecution", 50_000, false},
+		{"OnTxEnd", 50_000, false},
+		{"exact budget meter", 50_000, false},
+		{"post hook", 50_000, false},
+		{"sufficient", 200_000, false},
+		{"joined", 50_000, true},
+		{"invalid", 50_000, true},
+		{"fixed cap", 50_000, true},
+		{"tied cap", 50_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			payer := crypto.PubkeyToAddress(key.PublicKey)
+			genesis := vmtypes.DefaultGenesisState()
+			genesis.Params.EvmDenom = constants.ExampleAttoDenom
+			genesis.Params.ExtendedDenomOptions = &vmtypes.ExtendedDenomOptions{ExtendedDenom: constants.ExampleAttoDenom}
+			code := "0x600160005560006000a000" // SSTORE, LOG0
+			if tc.name == "invalid" {
+				code = "0xfe"
+			}
+			genesis.Preinstalls = []vmtypes.Preinstall{
+				{Name: "target", Address: target.Hex(), Code: code},
+				{Name: "reader", Address: reader.Hex(), Code: "0x6000620200005200"},
+			}
+			nw := network.NewUnitTestNetwork(createNetworkApp, network.WithPreFundedAccounts(payer.Bytes()),
+				network.WithCustomGenesis(network.CustomGenesisState{vmtypes.ModuleName: genesis}))
+			keeper, bank := nw.App.GetEVMKeeper(), nw.App.GetBankKeeper()
+			denom := nw.GetBaseDenom()
+			before := bank.GetBalance(nw.GetContext(), payer.Bytes(), denom).Amount
+			if tc.name == "post hook" {
+				keeper.SetHooks(deliveryPostHook(func(ctx sdk.Context, _ *ethtypes.Receipt) error {
+					db := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
+					_, err := keeper.CallEVMWithData(ctx, db, target, &reader, nil, false, false, nil)
+					return err
+				}))
+			} else {
+				keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+					if info.Mode != vmtracer.ModeDeliver {
+						return ctx, nil
+					}
+					ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+					tr := &meteredTrace{finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector)}}
+					read := func(callCtx sdk.Context) error {
+						var gasCap *big.Int
+						switch tc.name {
+						case "fixed cap":
+							gasCap = big.NewInt(30_000)
+						case "tied cap":
+							gasCap = new(big.Int).SetUint64(callCtx.GasMeter().GasRemaining())
+						}
+						_, err := keeper.CallEVMViewWithData(callCtx, target, &reader, nil, gasCap)
+						tr.pending = callCtx.GasMeter().GasConsumed()
+						if tc.name == "joined" {
+							return errors.Join(err, errors.New("observer unavailable"))
+						}
+						return err
+					}
+					if tc.name == "OnTxEnd" {
+						tr.end = func(error) { tr.LatchError(read(ctx)) }
+					} else {
+						tr.finalize = func(receipt *ethtypes.Receipt, _ error) error {
+							callCtx := ctx
+							if tc.name == "exact budget meter" {
+								remaining := uint64(0)
+								if info.Message.GasLimit > receipt.GasUsed {
+									remaining = info.Message.GasLimit - receipt.GasUsed
+								}
+								callCtx = ctx.WithGasMeter(storetypes.NewGasMeter(remaining))
+							}
+							return read(callCtx)
+						}
+					}
+					return ctx, tr
+				})
+			}
+			signer := ethtypes.LatestSignerForChainID(nw.GetEIP155ChainID())
+			tx, err := ethtypes.SignNewTx(key, signer, &ethtypes.LegacyTx{To: &target, Gas: tc.gas, GasPrice: big.NewInt(price)})
+			require.NoError(t, err)
+			var msg vmtypes.MsgEthereumTx
+			require.NoError(t, msg.FromSignedEthereumTx(tx, signer))
+			encoding := nw.GetEncodingConfig()
+			wrapped, err := msg.BuildTx(encoding.TxConfig.NewTxBuilder(), denom)
+			require.NoError(t, err)
+			raw, err := encoding.TxConfig.TxEncoder()(wrapped)
+			require.NoError(t, err)
+			block, err := nw.NextBlockWithTxs(raw)
+			require.NoError(t, err)
+			require.Len(t, block.TxResults, 1)
+			result := block.TxResults[0]
+			if tc.rejected {
+				require.NotZero(t, result.Code)
+				require.Contains(t, result.Log, "out of gas")
+				if tc.name == "joined" {
+					require.Contains(t, result.Log, "observer unavailable")
+				}
+				return
+			}
+			require.Equal(t, abci.CodeTypeOK, result.Code, result.Log)
+			ctx, err := nw.App.GetBaseApp().CreateQueryContext(nw.App.LastBlockHeight(), false)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, keeper.GetNonce(ctx, payer))
+			require.Equal(t, sdkmath.NewInt(result.GasUsed).MulRaw(price), before.Sub(bank.GetBalance(ctx, payer.Bytes(), denom).Amount))
+			receipt, err := deliveryBackend(t, nw, raw, block, true).GetTransactionReceipt(t.Context(), tx.Hash())
+			require.NoError(t, err)
+			if tc.name == "sufficient" {
+				require.Equal(t, hexutil.Uint(ethtypes.ReceiptStatusSuccessful), receipt["status"])
+				require.Equal(t, common.HexToHash("0x1"), keeper.GetState(ctx, target, common.Hash{}))
+				return
+			}
+			require.Equal(t, hexutil.Uint(ethtypes.ReceiptStatusFailed), receipt["status"])
+			require.Equal(t, hexutil.Uint64(tc.gas), receipt["gasUsed"])
+			require.Empty(t, receipt["logs"])
+			require.Equal(t, common.Hash{}, keeper.GetState(ctx, target, common.Hash{}))
+			responses, err := vmtypes.DecodeTxResponses(result.Data)
+			require.NoError(t, err)
+			require.Equal(t, vm.ErrOutOfGas.Error(), responses[0].VmError)
+			require.Empty(t, responses[0].Ret)
+		})
+	}
 }
 
 func TestPostHookDeliveryRejection(t *testing.T) {
@@ -229,17 +389,7 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 			require.True(t, bank.GetBalance(committed, hookRecipient, denom).IsZero(), "hook bank send must roll back")
 			require.Equal(t, uint64(1), nw.App.GetAccountKeeper().GetAccount(committed, payer.Bytes()).GetSequence())
 
-			block := &cmttypes.Block{
-				Header: cmttypes.Header{Height: height},
-				Data:   cmttypes.Data{Txs: cmttypes.Txs{txBytes}},
-			}
-			clientCtx := client.Context{}.WithTxConfig(encoding.TxConfig).WithCodec(encoding.Codec)
-			db := dbm.NewMemDB()
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
-			logger := log.NewNopLogger()
-			txIndexer := indexer.NewKVIndexer(db, logger, clientCtx)
-			require.NoError(t, txIndexer.IndexBlock(block, finalized.TxResults))
-			b := &backend.Backend{ClientCtx: clientCtx, Indexer: txIndexer, Logger: logger}
+			b := deliveryBackend(t, nw, txBytes, finalized, tc.data != nil)
 
 			chargedGas := gasLimit
 			if tc.data != nil {
@@ -260,14 +410,6 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 				require.Empty(t, responses[0].Logs)
 				require.Equal(t, chargedGas, responses[0].GasUsed)
 
-				// Only the Comet transport is stubbed; use the actual finalized result and index.
-				comet := mocks.NewClient(t)
-				comet.On("Block", mock.Anything, &height).Return(&cmtrpctypes.ResultBlock{Block: block}, nil).Once()
-				comet.On("BlockResults", mock.Anything, &height).Return(&cmtrpctypes.ResultBlockResults{
-					Height: height, TxsResults: finalized.TxResults, FinalizeBlockEvents: finalized.Events,
-				}, nil).Once()
-				b.RPCClient = comet
-				b.QueryClient = &rpctypes.QueryClient{QueryClient: nw.GetEvmClient()}
 				receipt, err := b.GetTransactionReceipt(t.Context(), tx.Hash())
 				require.NoError(t, err)
 				require.Equal(t, tx.Hash(), receipt["transactionHash"])
@@ -294,7 +436,7 @@ func TestPostHookDeliveryRejection(t *testing.T) {
 				}
 				require.NotNil(t, loggedGas)
 				require.Equal(t, result.GasUsed, *loggedGas)
-				entry, err := txIndexer.GetByTxHash(tx.Hash())
+				entry, err := b.Indexer.GetByTxHash(tx.Hash())
 				require.ErrorContains(t, err, "tx not found")
 				require.Nil(t, entry)
 				receipt, err := b.GetTransactionReceipt(t.Context(), tx.Hash())

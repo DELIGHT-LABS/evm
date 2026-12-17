@@ -3,8 +3,10 @@ package integration
 import (
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -24,6 +26,85 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 )
+
+func TestEstimatePostHookInternalCall(t *testing.T) {
+	contract, err := abi.JSON(strings.NewReader(`[{"type":"function","name":"read","inputs":[]}]`))
+	require.NoError(t, err)
+	for _, method := range []string{"CallEVM", "CallEVMWithData"} {
+		t.Run(method, func(t *testing.T) {
+			f := newCallRPCFixture(t)
+			reader := common.HexToAddress("0x4321")
+			state := statedb.New(f.ctx, f.keeper, statedb.NewEmptyTxConfig())
+			state.SetCode(reader, common.FromHex("0x6000620200005200"), tracing.CodeChangeUnspecified)
+			require.NoError(t, state.Commit())
+			var gasCap *big.Int
+			var retried, passRemainingCap bool
+			f.keeper.SetHooks(deliveryPostHook(func(ctx sdk.Context, _ *ethtypes.Receipt) error {
+				db := statedb.New(ctx, f.keeper, statedb.NewEmptyTxConfig())
+				if passRemainingCap {
+					gasCap = new(big.Int).SetUint64(ctx.GasMeter().GasRemaining())
+				}
+				var err error
+				if method == "CallEVM" {
+					_, err = f.keeper.CallEVM(ctx, db, contract, f.target, reader, false, false, gasCap, "read")
+				} else {
+					_, err = f.keeper.CallEVMWithData(ctx, db, f.target, &reader, nil, false, false, gasCap)
+				}
+				retried = retried || vmtypes.IsEstimateGasBudgetError(err)
+				return err
+			}))
+			args := vmtypes.TransactionArgs{To: &f.target}
+			var estimate hexutil.Uint64
+			require.NoError(t, f.client.Call(&estimate, "eth_estimateGas", args, f.height))
+			require.True(t, retried)
+			args.Gas = &estimate
+			var output hexutil.Bytes
+			require.NoError(t, f.client.Call(&output, "eth_call", args, f.height))
+			retried, gasCap = false, big.NewInt(30_000)
+			err := f.client.Call(&estimate, "eth_estimateGas", args, f.height)
+			require.ErrorContains(t, err, "out of gas")
+			require.NotContains(t, err.Error(), "gas required exceeds allowance")
+			require.False(t, retried)
+
+			// Passing the remaining hook budget explicitly tracks the parent
+			// budget across probes and still succeeds.
+			passRemainingCap, args.Gas = true, nil
+			require.NoError(t, f.client.Call(&estimate, "eth_estimateGas", args, f.height))
+			require.True(t, retried)
+		})
+	}
+}
+
+func TestMeteredViewCallAndEstimateBoundary(t *testing.T) {
+	f := newCallRPCFixture(t)
+	reader := common.HexToAddress("0x4321")
+	state := statedb.New(f.ctx, f.keeper, statedb.NewEmptyTxConfig())
+	state.SetCode(reader, common.FromHex("0x6000620200005200"), tracing.CodeChangeUnspecified)
+	require.NoError(t, state.Commit())
+	f.keeper.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		if info.Message.To == nil || *info.Message.To != f.target {
+			return ctx, nil
+		}
+		ctx, raw := vmglobal.TxTraceFactory(ctx, info)
+		tr := &meteredTrace{finalizingTrace: &finalizingTrace{Collector: raw.(vmglobal.Collector)}}
+		tr.finalize = func(*ethtypes.Receipt, error) error {
+			_, err := f.keeper.CallEVMViewWithData(ctx, f.target, &reader, nil, nil)
+			tr.pending = ctx.GasMeter().GasConsumed()
+			return err
+		}
+		return ctx, tr
+	})
+	gas := hexutil.Uint64(50_000)
+	args := vmtypes.TransactionArgs{To: &f.target, Gas: &gas}
+	var output hexutil.Bytes
+	err := f.client.Call(&output, "eth_call", args, f.height)
+	require.ErrorContains(t, err, vm.ErrOutOfGas.Error())
+	require.NotContains(t, err.Error(), "execution rejected")
+	var estimate hexutil.Uint64
+	err = f.client.Call(&estimate, "eth_estimateGas", args, f.height)
+	require.ErrorContains(t, err, "out of gas")
+	require.NotContains(t, err.Error(), "gas required exceeds allowance")
+}
 
 func TestEstimateGasRetriesParentLimitedView(t *testing.T) {
 	f := setupCallRPCFixture(t)

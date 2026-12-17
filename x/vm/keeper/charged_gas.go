@@ -75,13 +75,19 @@ func executePostTxHooks(ctx sdk.Context, gasLimit uint64, run func(sdk.Context) 
 }
 
 // Only a standalone hook OOG consumes the entire budget. A nested cause
-// must not hide an independent failure, a domain rejection or a view limit.
+// must not hide an independent failure, a domain rejection or an estimate shortfall.
 func isPostHookOutOfGas(err error) bool {
+	parentLimited := false
 	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
-		switch cause.(type) {
-		case types.MultiErrorUnwrapper, types.RevertDataCarrier, viewOutOfGasError, *domainRejectionError:
+		switch e := cause.(type) {
+		case parentGasShortfall:
+			if e.estimating {
+				return false
+			}
+			parentLimited = true
+		case types.MultiErrorUnwrapper, types.RevertDataCarrier, *domainRejectionError:
 			return false
 		}
 	}
-	return errors.Is(err, sdkerrors.ErrOutOfGas)
+	return parentLimited || errors.Is(err, sdkerrors.ErrOutOfGas)
 }

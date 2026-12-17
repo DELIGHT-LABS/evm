@@ -11,7 +11,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/cosmos/evm/server/config"
 	evmtrace "github.com/cosmos/evm/trace"
 	evmante "github.com/cosmos/evm/x/vm/ante"
 	"github.com/cosmos/evm/x/vm/statedb"
@@ -55,7 +54,12 @@ func (k Keeper) CallEVM(ctx sdk.Context, stateDB *statedb.StateDB, abi abi.ABI, 
 // Note: if you call this from a precompile context, ensure that
 // you use the existing stateDB.
 func (k Keeper) CallEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from common.Address, contract *common.Address, data []byte, commit bool, callFromPrecompile bool, gasCap *big.Int) (_ *types.MsgEthereumTxResponse, err error) {
-	res, _, _, err := k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil, vmtracer.ModeInternal)
+	remainingGas := ctx.GasMeter().GasRemaining()
+	limit := calculateCallGasLimit(remainingGas, gasCap)
+	res, gasShortfall, _, err := k.callEVMWithData(ctx, stateDB, from, contract, data, commit, callFromPrecompile, gasCap, nil, vmtracer.ModeInternal)
+	if gasShortfall && limit == remainingGas {
+		err = wrapParentGasShortfall(ctx, err, false)
+	}
 	return res, err
 }
 
@@ -73,15 +77,6 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 		attribute.Int("data_size", len(data)),
 	))
 	defer func() { evmtrace.EndSpanErr(span, err) }()
-	gasLimit := config.DefaultGasCap
-	if gasCap != nil && gasCap.Sign() > 0 {
-		if gasCap.BitLen() <= 64 {
-			provided := gasCap.Uint64()
-			if provided < gasLimit {
-				gasLimit = provided
-			}
-		}
-	}
 	callCtx := ctx
 	if !callFromPrecompile {
 		callCtx = evmante.BuildEvmExecutionCtx(ctx)
@@ -98,9 +93,7 @@ func (k Keeper) callEVMWithData(ctx sdk.Context, stateDB *statedb.StateDB, from 
 
 	// Cap the gas limit of this internal EVM call by the gas remaining on the
 	// transaction's Cosmos gas meter.
-	if remaining := ctx.GasMeter().GasRemaining(); remaining < gasLimit {
-		gasLimit = remaining
-	}
+	gasLimit := calculateCallGasLimit(ctx.GasMeter().GasRemaining(), gasCap)
 
 	msg := core.Message{
 		From:       from,
@@ -183,7 +176,7 @@ func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contr
 	res, gasShortfall, chargedGas, err := k.callEVMWithData(execCtx, stateDB, from, contract, data, false, false, new(big.Int).SetUint64(limit), viewNonce, vmtracer.ModeView)
 	if gasShortfall && limit == remainingGas {
 		ctx.GasMeter().ConsumeGas(remainingGas, "apply evm message")
-		return res, wrapViewOutOfGas(ctx, errorsmod.Wrap(sdkerrors.ErrOutOfGas, err.Error()))
+		return res, wrapParentGasShortfall(ctx, errorsmod.Wrap(sdkerrors.ErrOutOfGas, err.Error()), true)
 	}
 	if chargedGas > 0 {
 		ctx.GasMeter().ConsumeGas(chargedGas, "apply evm message")
