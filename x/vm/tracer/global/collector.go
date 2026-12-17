@@ -2,6 +2,7 @@ package global
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math/big"
@@ -25,8 +26,8 @@ type Collector interface {
 	ObservationBudget() uint64
 }
 
-// CollectorOptions configures optional retention and hook behavior for the
-// transaction-trace collector.
+// CollectorOptions configures optional call-boundary predicates and retention
+// behavior for the transaction-trace collector.
 type CollectorOptions struct {
 	// StreamOnly disables retaining the observation slice in memory and keeps
 	// only active call frames (O(call depth) memory). Observations() returns
@@ -38,6 +39,14 @@ type CollectorOptions struct {
 	// does not need balance-delta diagnostics, avoiding callback dispatch,
 	// big.Int allocations, and observation-budget consumption.
 	SkipBalanceChanges bool
+
+	// FullInputPredicate allows retaining full calldata (up to
+	// MaxFullInputBytes) for specific authenticated call boundaries.
+	FullInputPredicate func(depth int, caller, target common.Address, opcode byte, input []byte) bool
+
+	// InputDigestPredicate computes a SHA-256 digest of the full input before
+	// truncation and stores it in Observation.InputDigest.
+	InputDigestPredicate func(depth int, caller, target common.Address, opcode byte) bool
 }
 
 // txTraceCollector owns the execution journal, including reverted attempts.
@@ -77,11 +86,18 @@ type observationSubscriber struct {
 	fn vmtracer.Observer
 }
 
-const DefaultObservationBudget uint64 = 100_000
+const (
+	DefaultObservationBudget uint64 = 100_000
+
+	DefaultInputPrefixBytes = 4
+	ERC20InputPrefixBytes   = 100
+	MaxFullInputBytes       = 1 << 20
+)
 
 var (
 	erc20TransferSelector     = []byte{0xa9, 0x05, 0x9c, 0xbb}
 	erc20TransferFromSelector = []byte{0x23, 0xb8, 0x72, 0xdd}
+	erc20TransferTopic        = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
 )
 
 // NewCollector creates the default transaction-trace collector.
@@ -116,10 +132,7 @@ func (c *txTraceCollector) Hooks() *tracing.Hooks {
 			if c.budgetExceeded {
 				return
 			}
-			c.emitObservation(vmtracer.Observation{
-				Kind: vmtracer.Log,
-				Log:  log,
-			})
+			c.emitObservation(captureLog(log))
 		},
 	}
 	if !c.opts.SkipBalanceChanges {
@@ -260,7 +273,7 @@ func (c *txTraceCollector) status(id uint64) vmtracer.CallStatus {
 // CurrentCall returns the active call's facts without requiring caller-side
 // stack reconstruction. It does not infer AA evidence.
 func (c *txTraceCollector) CurrentCall() (vmtracer.Observation, bool) {
-	if c == nil || c.skippedDepth > 0 {
+	if c == nil {
 		return vmtracer.Observation{}, false
 	}
 
@@ -384,7 +397,7 @@ func (c *txTraceCollector) emitObservation(e vmtracer.Observation) bool {
 	// reverted yet. CallExit already carries its local status from onExit; all
 	// other live observations have an active zero status.
 	if !c.opts.StreamOnly {
-		e = cloneObservation(e)
+		e = cloneObservationValues(e)
 		c.events = append(c.events, e)
 	}
 
@@ -392,11 +405,11 @@ func (c *txTraceCollector) emitObservation(e vmtracer.Observation) bool {
 	case 0:
 	case 1:
 		sub := c.subscribers[0]
-		c.LatchError(sub.fn(cloneObservation(e)))
+		c.LatchError(sub.fn(cloneObservationValues(e)))
 	default:
 		subscribers := append([]observationSubscriber(nil), c.subscribers...)
 		for _, sub := range subscribers {
-			c.LatchError(sub.fn(cloneObservation(e)))
+			c.LatchError(sub.fn(cloneObservationValues(e)))
 		}
 	}
 	return true
@@ -404,10 +417,6 @@ func (c *txTraceCollector) emitObservation(e vmtracer.Observation) bool {
 
 func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
 	if c == nil {
-		return
-	}
-	if c.budgetExceeded {
-		c.skippedDepth++
 		return
 	}
 
@@ -433,6 +442,11 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 		return
 	}
 
+	isERC20Call := typ == byte(vm.CALL) && len(input) >= 4 &&
+		(bytes.Equal(input[:4], erc20TransferSelector) || bytes.Equal(input[:4], erc20TransferFromSelector))
+
+	storedInput, inputDigest, hasInputDigest := c.captureCallInput(depth, typ, from, to, input, isERC20Call)
+
 	parent := c.currentObservationCall()
 	c.nextCall++
 	e := vmtracer.Observation{
@@ -446,7 +460,9 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 		Target:           to,
 		ExecutionAddress: to,
 		CodeAddress:      to,
-		Input:            input,
+		Input:            storedInput,
+		InputDigest:      inputDigest,
+		HasInputDigest:   hasInputDigest,
 		Gas:              gas,
 		Value:            value,
 	}
@@ -470,7 +486,7 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 	}
 
 	if c.opts.StreamOnly {
-		c.activeFrames = append(c.activeFrames, cloneObservation(e))
+		c.activeFrames = append(c.activeFrames, cloneObservationValues(e))
 	} else {
 		c.calls = append(c.calls, observationCall{
 			index:            len(c.events),
@@ -496,12 +512,16 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 		return
 	}
 
-	if typ == byte(vm.CALL) && len(input) >= 4 && (bytes.Equal(input[:4], erc20TransferSelector) || bytes.Equal(input[:4], erc20TransferFromSelector)) {
+	if isERC20Call {
+		erc20Input := storedInput
+		if len(erc20Input) > ERC20InputPrefixBytes {
+			erc20Input = erc20Input[:ERC20InputPrefixBytes]
+		}
 		c.emitObservation(vmtracer.Observation{
 			Kind:   vmtracer.ERC20Call,
 			Caller: from,
 			Target: to,
-			Input:  input,
+			Input:  erc20Input,
 			Opcode: typ,
 		})
 	}
@@ -509,10 +529,6 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 
 func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, reverted bool) {
 	if c == nil {
-		return
-	}
-	if c.skippedDepth > 0 {
-		c.skippedDepth--
 		return
 	}
 
@@ -541,7 +557,6 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 			Kind:     vmtracer.CallExit,
 			CallID:   id,
 			Status:   status,
-			Output:   output,
 			Gas:      gas,
 			Err:      err,
 			Reverted: reverted,
@@ -559,11 +574,14 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 		Kind:     vmtracer.CallExit,
 		CallID:   id,
 		Status:   status,
-		Output:   output,
 		Gas:      gas,
 		Err:      err,
 		Reverted: reverted,
 	})
+
+	if reverted && f.index < len(c.events) && f.depth > 1 {
+		c.events[f.index].Input = nil
+	}
 
 	c.stack = c.stack[:len(c.stack)-1]
 }
@@ -571,7 +589,7 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 // RecordNativeTransfer is called only after the EVM Transfer function executes.
 // Balance callbacks are separate facts and are never tuple-deduplicated or paired.
 func (c *txTraceCollector) RecordNativeTransfer(from, to common.Address, value *big.Int) {
-	if c == nil || c.budgetExceeded || value == nil || value.Sign() == 0 {
+	if c == nil || value == nil || value.Sign() == 0 {
 		return
 	}
 
@@ -590,6 +608,7 @@ func (c *txTraceCollector) RecordNativeTransfer(from, to common.Address, value *
 		}
 		opcode = f.opcode
 	}
+
 	if opcode != byte(vm.CALL) && opcode != byte(vm.CREATE) && opcode != byte(vm.CREATE2) {
 		c.collectionError(fmt.Errorf("movement in unsupported opcode %x", opcode))
 		return
@@ -604,9 +623,50 @@ func (c *txTraceCollector) RecordNativeTransfer(from, to common.Address, value *
 	})
 }
 
-func cloneObservation(e vmtracer.Observation) vmtracer.Observation {
-	e.Input = append([]byte(nil), e.Input...)
-	e.Output = append([]byte(nil), e.Output...)
+func (c *txTraceCollector) captureCallInput(depth int, typ byte, from, to common.Address, input []byte, isERC20Call bool) ([]byte, [32]byte, bool) {
+	var inputDigest [32]byte
+	hasInputDigest := false
+	if c.opts.InputDigestPredicate != nil && c.opts.InputDigestPredicate(depth, from, to, typ) {
+		inputDigest = sha256.Sum256(input)
+		hasInputDigest = true
+	}
+
+	switch {
+	case c.opts.FullInputPredicate != nil &&
+		c.opts.FullInputPredicate(depth, from, to, typ, input) &&
+		len(input) <= MaxFullInputBytes:
+		return bytes.Clone(input), inputDigest, hasInputDigest
+	case isERC20Call:
+		return bytes.Clone(input[:min(len(input), ERC20InputPrefixBytes)]), inputDigest, hasInputDigest
+	default:
+		return bytes.Clone(input[:min(len(input), DefaultInputPrefixBytes)]), inputDigest, hasInputDigest
+	}
+}
+
+func captureLog(log *ethtypes.Log) vmtracer.Observation {
+	if log == nil {
+		return vmtracer.Observation{Kind: vmtracer.Log}
+	}
+	l := *log
+	l.Topics = append([]common.Hash(nil), log.Topics...)
+	if len(log.Topics) == 3 && log.Topics[0] == erc20TransferTopic && len(log.Data) == 32 {
+		l.Data = bytes.Clone(log.Data)
+		return vmtracer.Observation{
+			Kind: vmtracer.Log,
+			Log:  &l,
+		}
+	}
+	digest := sha256.Sum256(log.Data)
+	l.Data = nil
+	return vmtracer.Observation{
+		Kind:             vmtracer.Log,
+		Log:              &l,
+		LogDataDigest:    digest,
+		HasLogDataDigest: true,
+	}
+}
+
+func cloneObservationValues(e vmtracer.Observation) vmtracer.Observation {
 	if e.Value != nil {
 		e.Value = new(big.Int).Set(e.Value)
 	}
@@ -623,10 +683,16 @@ func cloneObservation(e vmtracer.Observation) vmtracer.Observation {
 		u := *e.UserOperation
 		e.UserOperation = &u
 	}
+	return e
+}
+
+func cloneObservation(e vmtracer.Observation) vmtracer.Observation {
+	e = cloneObservationValues(e)
+	e.Input = bytes.Clone(e.Input)
 	if e.Log != nil {
 		l := *e.Log
 		l.Topics = append([]common.Hash(nil), l.Topics...)
-		l.Data = append([]byte(nil), l.Data...)
+		l.Data = bytes.Clone(l.Data)
 		e.Log = &l
 	}
 	return e

@@ -21,16 +21,19 @@
 // The per-gas term covers child frames and metered native work. Verkle keeps the
 // legacy allowance because it uses a different gas schedule.
 //
-// The budget counts records. Log payloads and call inputs and outputs are
-// copied separately for storage, observer delivery, and journal reads. Apps
-// adding native precompiles must account for the records their extensions
-// produce, including logs and nested calls whose output is later reverted.
-// Explicit collectors created with NewCollectorWithBudget or
-// NewCollectorWithOptions use that hard limit. Consumers that only stream
-// observations via Observe(...) can enable CollectorOptions.StreamOnly to avoid
-// retaining the observation slice in memory (keeping O(call depth) active
-// frames only), and CollectorOptions.SkipBalanceChanges to omit the
-// OnBalanceChange hook when balance deltas are unused.
+// The record budget counts observations, while payload retention is bounded
+// structurally: call outputs are omitted, call inputs are truncated to their
+// policy-relevant prefix (DefaultInputPrefixBytes or ERC20InputPrefixBytes)
+// unless retained by CollectorOptions.FullInputPredicate, and non-ERC20-Transfer
+// log payloads are hashed on the fly into LogDataDigest. Consumers that only
+// stream observations via Observe(...) can additionally enable
+// CollectorOptions.StreamOnly to avoid retaining the observation slice in
+// memory (keeping O(call depth) active frames only), and
+// CollectorOptions.SkipBalanceChanges to omit the OnBalanceChange hook when
+// balance deltas are unused. Apps adding native
+// precompiles must still account for the observation records their extensions
+// produce. Explicit collectors created with NewCollectorWithBudget or
+// NewCollectorWithOptions use the specified record limit.
 //
 // # Recommended EVM execution APIs
 //
