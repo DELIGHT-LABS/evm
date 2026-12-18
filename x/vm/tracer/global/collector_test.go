@@ -478,6 +478,46 @@ func TestStreamOnlyCollectorDeliversEventsWithoutRetainingJournal(t *testing.T) 
 	require.ErrorContains(t, capped.ExecutionError(), "raw observation budget exceeded")
 }
 
+func TestCollectorKeepsParentFrameWhenChildIsSkipped(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		streamOnly bool
+	}{
+		{name: "retained"},
+		{name: "stream only", streamOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewCollectorWithOptions(1, CollectorOptions{StreamOnly: tc.streamOnly})
+			require.NoError(t, err)
+			c.SetCodeReader(func(common.Address) []byte { return nil })
+			hooks := c.Hooks()
+			caller, parent, child := common.HexToAddress("0xaa"), common.HexToAddress("0xbb"), common.HexToAddress("0xcc")
+			hooks.OnEnter(0, byte(vm.CALL), caller, parent, nil, 1000, nil)
+			hooks.OnEnter(1, byte(vm.CALL), parent, child, nil, 500, nil)
+			hooks.OnEnter(2, byte(vm.SELFDESTRUCT), child, caller, nil, 0, big.NewInt(1))
+			hooks.OnExit(2, nil, 0, nil, false)
+			_, active := c.CurrentCall()
+			require.False(t, active)
+
+			hooks.OnExit(1, nil, 100, vm.ErrExecutionReverted, true)
+			current, active := c.CurrentCall()
+			require.True(t, active)
+			require.Equal(t, parent, current.Target)
+			require.False(t, current.Status.Exited)
+
+			hooks.OnExit(0, nil, 300, nil, false)
+			_, active = c.CurrentCall()
+			require.False(t, active)
+			require.ErrorContains(t, c.Error(), "raw observation budget exceeded")
+			if !tc.streamOnly {
+				observations := c.Observations()
+				require.Len(t, observations, 1)
+				require.Equal(t, vmtracer.CallStatus{Exited: true, Success: true}, observations[0].Status)
+			}
+		})
+	}
+}
+
 func TestSingleSubscriberSnapshotSemantics(t *testing.T) {
 	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{StreamOnly: true})
 	require.NoError(t, err)
