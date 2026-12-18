@@ -32,6 +32,9 @@ func (s *StateDB) DetachTracerManager() {
 	if s.writeCache != nil {
 		s.cacheCtx = vmtracer.WithoutManager(s.cacheCtx)
 	}
+	if !s.nestedPrecompile && s.precompileScope != nil {
+		s.precompileScope.resolve = nil
+	}
 }
 
 // PrepareTraceResult reads surviving native writes without publishing the cache.
