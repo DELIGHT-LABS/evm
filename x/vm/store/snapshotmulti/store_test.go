@@ -168,3 +168,18 @@ func TestSnapshotMultiLatestVersion(t *testing.T) {
 	ver2 := snapshotStore.LatestVersion()
 	require.Equal(t, ver2, int64(idx1+1))
 }
+
+func TestEnableJournalIsIdempotent(t *testing.T) {
+	snapshotStore, key := setupStore()
+	require.True(t, snapshotStore.EnableJournal())
+
+	kv := snapshotStore.GetKVStore(key)
+	kv.Set([]byte("k1"), []byte("v1"))
+
+	// Calling EnableJournal() again must be a no-op and preserve existing writes.
+	require.True(t, snapshotStore.EnableJournal())
+	require.Equal(t, []byte("v1"), snapshotStore.GetKVStore(key).Get([]byte("k1")))
+
+	snapshotStore.Write()
+	require.Equal(t, []byte("v1"), snapshotStore.GetKVStore(key).Get([]byte("k1")))
+}

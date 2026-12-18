@@ -445,13 +445,32 @@ func TestRevertedNestedCallsPreserveBoundedInputPrefix(t *testing.T) {
 	assertMarooTraceStructure(t, facts)
 
 	// facts[2] = ERC-20 CallEnter, facts[3] = ERC20Call, facts[5] = generic CallEnter
+	raw := c.(*txTraceCollector)
 	require.Equal(t, vmtracer.CallEnter, facts[2].Kind)
 	require.Equal(t, erc20Input[:ERC20InputPrefixBytes], facts[2].Input)
+	require.Equal(t, ERC20InputPrefixBytes, cap(raw.events[2].Input))
+	require.True(t, facts[2].InputTruncated)
 	require.Equal(t, vmtracer.ERC20Call, facts[3].Kind)
 	require.Equal(t, facts[2].Input, facts[3].Input)
+	require.Equal(t, ERC20InputPrefixBytes, cap(raw.events[3].Input), "ERC20Call must not retain large backing array")
+	require.True(t, facts[3].InputTruncated)
 
 	require.Equal(t, vmtracer.CallEnter, facts[5].Kind)
 	require.Equal(t, genericInput[:DefaultInputPrefixBytes], facts[5].Input)
+	require.True(t, facts[5].InputTruncated)
+
+	// InputDigestPredicate must skip inputs larger than MaxFullInputBytes.
+	cDigest, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{
+		InputDigestPredicate: func(int, common.Address, common.Address, byte) bool { return true },
+	})
+	require.NoError(t, err)
+	cDigest.SetCodeReader(func(common.Address) []byte { return nil })
+	oversized := make([]byte, MaxFullInputBytes+1)
+	cDigest.Hooks().OnEnter(0, byte(vm.CALL), caller, target, oversized, 100_000, nil)
+	cDigest.Hooks().OnExit(0, nil, 10_000, nil, false)
+	digestFacts := cDigest.Observations()
+	require.False(t, digestFacts[0].HasInputDigest)
+	require.True(t, digestFacts[0].InputTruncated)
 }
 
 func TestStreamOnlyCollectorDeliversEventsWithoutRetainingJournal(t *testing.T) {
@@ -717,6 +736,14 @@ func TestSkipBalanceChangesAndInputSlabIsolation(t *testing.T) {
 	extended := append(inputs[0], 0xff)
 	require.Equal(t, []byte{0x11, 0x22, 0x33, 0x44, 0xff}, extended)
 	require.Equal(t, []byte{0xaa, 0xbb, 0xcc, 0xdd}, inputs[1])
+
+	// Direct copySmallInput check: cap must equal len ([:n:n]) so append cannot overwrite adjacent slab bytes.
+	raw := c.(*txTraceCollector)
+	first := raw.copySmallInput([]byte{1, 2, 3, 4})
+	second := raw.copySmallInput([]byte{5, 6, 7, 8})
+	require.Equal(t, 4, cap(first))
+	_ = append(first, 0x99)
+	require.Equal(t, []byte{5, 6, 7, 8}, second)
 }
 
 func BenchmarkCollectorEmit(b *testing.B) {

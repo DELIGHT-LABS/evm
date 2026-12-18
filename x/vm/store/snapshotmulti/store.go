@@ -12,9 +12,10 @@ import (
 )
 
 type Store struct {
-	stores    map[storetypes.StoreKey]types.SnapshotKVStore
-	storeKeys []storetypes.StoreKey // ordered keys
-	head      int
+	stores         map[storetypes.StoreKey]types.SnapshotKVStore
+	storeKeys      []storetypes.StoreKey // ordered keys
+	head           int
+	journalEnabled bool
 }
 
 var _ types.SnapshotMultiStore = (*Store)(nil)
@@ -43,6 +44,9 @@ func NewStore(cms storetypes.MultiStore, keys map[string]storetypes.StoreKey) *S
 // EnableJournal switches a fresh cache to fixed-depth snapshots. Existing
 // writes stay in the base cache. Never replace active rollback boundaries.
 func (s *Store) EnableJournal() bool {
+	if s.journalEnabled {
+		return true
+	}
 	if s.head != types.InitialHead {
 		return false
 	}
@@ -53,6 +57,7 @@ func (s *Store) EnableJournal() bool {
 			s.stores[key] = snapshotkv.NewJournalStore(s.GetObjKVStore(key), storetypes.AnyIsZero, storetypes.AnyValueLen)
 		}
 	}
+	s.journalEnabled = true
 	return true
 }
 
