@@ -19,7 +19,7 @@ type Store struct {
 
 var _ types.SnapshotMultiStore = (*Store)(nil)
 
-// NewStore creates a new Store objectwith CacheMultiStore and KVStoreKeys
+// NewStore creates a new Store object with CacheMultiStore and KVStoreKeys
 func NewStore(cms storetypes.MultiStore, keys map[string]storetypes.StoreKey) *Store {
 	s := &Store{
 		stores:    make(map[storetypes.StoreKey]types.SnapshotKVStore),
@@ -38,6 +38,22 @@ func NewStore(cms storetypes.MultiStore, keys map[string]storetypes.StoreKey) *S
 	}
 
 	return s
+}
+
+// EnableJournal switches a fresh cache to fixed-depth snapshots. Existing
+// writes stay in the base cache. Never replace active rollback boundaries.
+func (s *Store) EnableJournal() bool {
+	if s.head != types.InitialHead {
+		return false
+	}
+	for _, key := range s.storeKeys {
+		if _, ok := key.(*storetypes.KVStoreKey); ok {
+			s.stores[key] = snapshotkv.NewJournalStore(s.GetKVStore(key), storetypes.BytesIsZero, storetypes.BytesValueLen)
+		} else {
+			s.stores[key] = snapshotkv.NewJournalStore(s.GetObjKVStore(key), storetypes.AnyIsZero, storetypes.AnyValueLen)
+		}
+	}
+	return true
 }
 
 // NewStore creates a new Store object with KVStores
