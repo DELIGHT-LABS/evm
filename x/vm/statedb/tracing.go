@@ -20,6 +20,9 @@ func (s *StateDB) AttachTracerManager(manager *vmtracer.Manager) {
 	s.ctx = vmtracer.WithManager(s.ctx, manager)
 	if s.writeCache != nil {
 		s.cacheCtx = vmtracer.WithManager(s.cacheCtx, manager)
+		if !s.nestedPrecompile {
+			s.initPrecompileBudget()
+		}
 	}
 }
 

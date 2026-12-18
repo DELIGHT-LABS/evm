@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cosmos/evm/x/vm/statedb"
+	vmtracer "github.com/cosmos/evm/x/vm/tracer"
+	"github.com/cosmos/evm/x/vm/tracer/global"
 
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil"
@@ -135,4 +137,36 @@ func TestCommitAtomicity(t *testing.T) {
 		require.Equal(t, uint256.NewInt(1_000_000), persisted(db, credit).Balance)
 		require.Equal(t, uint256.NewInt(7), persisted(db, precompileAddr).Balance)
 	})
+}
+
+type commitBudgetJournal struct{ vmtracer.Journal }
+
+func (commitBudgetJournal) UserOpPrecompileBudget() func() (uint64, bool, bool) {
+	return func() (uint64, bool, bool) { return 0, false, true }
+}
+
+func TestCommitKeepsParentPrecompileSnapshot(t *testing.T) {
+	key := storetypes.NewKVStoreKey("evm")
+	ctx := testutil.DefaultContext(key, storetypes.NewTransientStoreKey("evm_t"))
+	keeper := &atomicTestKeeper{key: key}
+	manager := vmtracer.New(nil)
+	manager.InstallGlobal(commitBudgetJournal{Journal: global.NewCollector()})
+	parent := statedb.New(vmtracer.WithManager(ctx, manager), keeper, emptyTxConfig)
+	cacheCtx, err := parent.GetCacheContext()
+	require.NoError(t, err)
+	view := cacheCtx.MultiStore().GetKVStore(key)
+	snapshot := parent.Snapshot()
+	require.NoError(t, parent.AddPrecompileFn(parent.MultiStoreSnapshot()))
+	require.Same(t, view, cacheCtx.MultiStore().GetKVStore(key))
+
+	addr := common.HexToAddress("0x01")
+	child := statedb.New(cacheCtx, keeper, emptyTxConfig)
+	child.AddBalance(addr, uint256.NewInt(7), tracing.BalanceChangeUnspecified)
+	require.NoError(t, child.Commit())
+	require.Equal(t, uint256.NewInt(7), keeper.GetAccount(cacheCtx, addr).Balance)
+	require.Nil(t, keeper.GetAccount(ctx, addr))
+
+	parent.RevertToSnapshot(snapshot)
+	require.Nil(t, keeper.GetAccount(cacheCtx, addr))
+	require.Nil(t, keeper.GetAccount(ctx, addr))
 }

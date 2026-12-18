@@ -10,10 +10,7 @@ const (
 )
 
 // MaxPrecompileCalls is the maximum number of precompile calls
-// issued by a top-level StateDB and every StateDB nested in its
-// precompile calls. We want to limit this because for each
-// precompile tx we're creating a cached context. A StateDB built
-// from a context that carries no limit is top-level and starts
-// its own count, so a Cosmos transaction that builds several
-// top-level StateDBs gets a separate limit for each of them.
+// issued by a top-level StateDB and its nested StateDBs per budget.
+// An authenticated UserOp shares one budget across validation and execution.
+// All unscoped calls retain the original transaction-wide budget.
 const MaxPrecompileCalls uint64 = 20
