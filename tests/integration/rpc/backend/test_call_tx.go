@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -566,13 +567,34 @@ func (s *TestSuite) TestDoCallUsesConfiguredGasCapInCollector() {
 	header := RegisterHeader(s.backend.ClientCtx.Client.(*mocks.Client), &height, nil)
 	header.Header.ProposerAddress = queryCtx.BlockHeader().ProposerAddress
 
+	existingFactories := k.GlobalTracerFactories()
 	var collector vmglobaltracer.Collector
-	k.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+	testFactory := func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
 		s.Require().Equal(gasCap, execution.Message.GasLimit)
-		ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+		if len(existingFactories) == 0 {
+			ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+			collector = tracer.(vmglobaltracer.Collector)
+			return ctx, tracer
+		}
+		// Downstream apps (such as Maroo) register their own journal and
+		// post-tx hooks. Keep their factories intact and observe via plain
+		// hooks so the manager does not reject a second Journal.
+		_, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
 		collector = tracer.(vmglobaltracer.Collector)
-		return ctx, tracer
-	})
+		hooks := *collector.Hooks()
+		origStart := hooks.OnTxStart
+		hooks.OnTxStart = func(vmCtx *tracing.VMContext, tx *ethtypes.Transaction, from common.Address) {
+			if vmCtx != nil && vmCtx.StateDB != nil {
+				collector.SetCodeReader(vmCtx.StateDB.GetCode)
+			}
+			if origStart != nil {
+				origStart(vmCtx, tx, from)
+			}
+		}
+		return ctx, vmtracer.FromHooks(&hooks)
+	}
+	factories := append(append([]vmtracer.GlobalFactory(nil), existingFactories...), testFactory)
+	k.SetGlobalTracerFactories(factories...)
 	queryClient := s.backend.QueryClient.QueryClient.(*mocks.EVMQueryClient)
 	queryClient.EXPECT().EthCall(mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, req *evmtypes.EthCallRequest, opts ...grpc.CallOption) (*evmtypes.MsgEthereumTxResponse, error) {
@@ -583,10 +605,10 @@ func (s *TestSuite) TestDoCallUsesConfiguredGasCapInCollector() {
 	to := common.HexToAddress("0xeeef")
 	requestedGas := hexutil.Uint64(2 * gasCap)
 
-	// Cleanup: Restore the backend gas cap and remove the test factory.
+	// Cleanup: Restore the backend gas cap and original tracer factories.
 	s.T().Cleanup(func() {
 		rpcConfig.GasCap = previousCap
-		k.SetGlobalTracerFactories()
+		k.SetGlobalTracerFactories(existingFactories...)
 	})
 
 	// Test: Submit an eth_call that asks for more gas than the configured cap.
