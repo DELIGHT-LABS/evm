@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"crypto/sha256"
 	"math/big"
 	"testing"
 
@@ -196,19 +197,22 @@ func TestDomainFailureDiscardsEVMLogs(t *testing.T) {
 					require.NotNil(t, response)
 					require.Len(t, ends, 1)
 					require.NoError(t, ends[0], "the EVM must succeed before the domain cause is latched")
-					var emitted []*ethtypes.Log
+					var emitted []vmtracer.Observation
 					for _, observation := range collector.Observations() {
 						if observation.Kind == vmtracer.Log {
-							emitted = append(emitted, observation.Log)
+							emitted = append(emitted, observation)
 						}
 					}
 					require.Len(t, emitted, 2)
-					require.Equal(t, target, emitted[0].Address)
-					require.Equal(t, target, emitted[1].Address)
-					require.Equal(t, []byte{0x12}, emitted[0].Data)
-					require.Equal(t, []byte{0x12}, emitted[1].Data)
-					require.Empty(t, emitted[0].Topics)
-					require.Equal(t, []common.Hash{common.HexToHash("0xab")}, emitted[1].Topics)
+					for _, observation := range emitted {
+						require.NotNil(t, observation.Log)
+						require.Equal(t, target, observation.Log.Address)
+						require.Nil(t, observation.Log.Data)
+						require.True(t, observation.HasLogDataDigest)
+						require.Equal(t, sha256.Sum256([]byte{0x12}), observation.LogDataDigest)
+					}
+					require.Empty(t, emitted[0].Log.Topics)
+					require.Equal(t, []common.Hash{common.HexToHash("0xab")}, emitted[1].Log.Topics)
 					actualCtx = actualCtx.WithGasMeter(storetypes.NewInfiniteGasMeter())
 					actualState := keeper.GetState(actualCtx, target, slot)
 					t.Logf("code=%x EVMEnd=%v emitted=%d VmError=%q Ret=%x GasUsed=%d MaxUsedGas=%d responseLogs=%d state=%s parent=%s",
