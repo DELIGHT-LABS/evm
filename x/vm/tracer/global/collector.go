@@ -454,8 +454,7 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 		return
 	}
 
-	isERC20Call := typ == byte(vm.CALL) && len(input) >= 4 &&
-		(bytes.Equal(input[:4], erc20TransferSelector) || bytes.Equal(input[:4], erc20TransferFromSelector))
+	isERC20Call := isERC20TransferCall(typ, input)
 
 	storedInput, inputDigest, hasInputDigest := c.captureCallInput(depth, typ, from, to, input, isERC20Call)
 
@@ -596,7 +595,14 @@ func (c *txTraceCollector) onExit(_ int, _ []byte, gas uint64, err error, revert
 	})
 
 	if reverted && f.index < len(c.events) && f.depth > 1 {
-		c.events[f.index].Input = nil
+		in := c.events[f.index].Input
+		prefixLen := DefaultInputPrefixBytes
+		if isERC20TransferCall(f.opcode, in) {
+			prefixLen = ERC20InputPrefixBytes
+		}
+		if len(in) > prefixLen {
+			c.events[f.index].Input = c.copySmallInput(in[:prefixLen])
+		}
 	}
 
 	c.stack = c.stack[:len(c.stack)-1]
@@ -637,6 +643,11 @@ func (c *txTraceCollector) RecordNativeTransfer(from, to common.Address, value *
 		Amount: value,
 		Opcode: opcode,
 	})
+}
+
+func isERC20TransferCall(opcode byte, input []byte) bool {
+	return opcode == byte(vm.CALL) && len(input) >= 4 &&
+		(bytes.Equal(input[:4], erc20TransferSelector) || bytes.Equal(input[:4], erc20TransferFromSelector))
 }
 
 func (c *txTraceCollector) captureCallInput(depth int, typ byte, from, to common.Address, input []byte, isERC20Call bool) ([]byte, [32]byte, bool) {

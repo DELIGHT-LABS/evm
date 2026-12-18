@@ -394,9 +394,9 @@ func TestCompactCollectorBoundsPayloads(t *testing.T) {
 	require.Equal(t, erc20Log.Data, facts[5].Log.Data)
 	require.False(t, facts[5].HasLogDataDigest)
 
-	// 6: depth 3 CallEnter -> reverted so Input released to nil, but InputDigest preserved
+	// 6: depth 3 CallEnter -> reverted keeps bounded 4B selector and InputDigest
 	require.Equal(t, vmtracer.CallEnter, facts[6].Kind)
-	require.Nil(t, facts[6].Input)
+	require.Equal(t, execCalldata[:DefaultInputPrefixBytes], facts[6].Input)
 	require.True(t, facts[6].HasInputDigest)
 	require.Equal(t, sha256.Sum256(execCalldata), facts[6].InputDigest)
 
@@ -406,6 +406,52 @@ func TestCompactCollectorBoundsPayloads(t *testing.T) {
 			require.Nil(t, f.Output)
 		}
 	}
+}
+
+func TestRevertedNestedCallsPreserveBoundedInputPrefix(t *testing.T) {
+	caller := common.HexToAddress("0xaa")
+	target := common.HexToAddress("0xbb")
+	token := common.HexToAddress("0xcc")
+
+	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{
+		FullInputPredicate: func(depth int, _, _ common.Address, _ byte, _ []byte) bool {
+			return depth == 2
+		},
+	})
+	require.NoError(t, err)
+	c.SetCodeReader(func(common.Address) []byte { return nil })
+
+	largeTail := bytes.Repeat([]byte{0x5a}, 512)
+	erc20Input := append([]byte{0x23, 0xb8, 0x72, 0xdd}, largeTail...)
+	genericInput := append([]byte{0xde, 0xad, 0xbe, 0xef}, largeTail...)
+
+	hooks := c.Hooks()
+	hooks.OnEnter(0, byte(vm.CALL), caller, target, []byte{0x01, 0x02, 0x03, 0x04}, 1_000_000, nil)
+	hooks.OnEnter(1, byte(vm.CALL), target, caller, []byte{0x05, 0x06, 0x07, 0x08}, 800_000, nil)
+
+	// Reverted depth-2 ERC-20 call: full input released down to 100B prefix, matching ERC20Call.Input.
+	hooks.OnEnter(2, byte(vm.CALL), caller, token, erc20Input, 300_000, nil)
+	hooks.OnExit(2, nil, 100_000, vm.ErrExecutionReverted, true)
+
+	// Reverted depth-2 generic call: full input released down to 4B selector.
+	hooks.OnEnter(2, byte(vm.CALL), caller, target, genericInput, 300_000, nil)
+	hooks.OnExit(2, nil, 100_000, vm.ErrExecutionReverted, true)
+
+	hooks.OnExit(1, nil, 400_000, nil, false)
+	hooks.OnExit(0, nil, 500_000, nil, false)
+
+	facts := c.Observations()
+	require.NoError(t, c.Error())
+	assertMarooTraceStructure(t, facts)
+
+	// facts[2] = ERC-20 CallEnter, facts[3] = ERC20Call, facts[5] = generic CallEnter
+	require.Equal(t, vmtracer.CallEnter, facts[2].Kind)
+	require.Equal(t, erc20Input[:ERC20InputPrefixBytes], facts[2].Input)
+	require.Equal(t, vmtracer.ERC20Call, facts[3].Kind)
+	require.Equal(t, facts[2].Input, facts[3].Input)
+
+	require.Equal(t, vmtracer.CallEnter, facts[5].Kind)
+	require.Equal(t, genericInput[:DefaultInputPrefixBytes], facts[5].Input)
 }
 
 func TestStreamOnlyCollectorDeliversEventsWithoutRetainingJournal(t *testing.T) {
