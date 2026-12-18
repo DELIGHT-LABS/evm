@@ -233,3 +233,68 @@ func TestIncrementalFlushWritesOnlyPendingSlots(t *testing.T) {
 	require.Equal(t, 1, keeper.writes.setState)
 	require.Equal(t, nativeValue, keeper.GetState(cache, addr, first))
 }
+
+func TestIncrementalFlushAccountsAndNativeFallback(t *testing.T) {
+	ctx, keeper := newFlushTestContext(true)
+	addr, other := common.Address{1}, common.Address{2}
+	for _, account := range []common.Address{addr, other} {
+		require.NoError(t, keeper.SetAccount(ctx, account, statedb.Account{Balance: uint256.NewInt(1)}))
+	}
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	cache, err := db.GetCacheContext()
+	require.NoError(t, err)
+	db.SetState(addr, common.Hash{1}, common.Hash{2})
+	db.SetState(other, common.Hash{1}, common.Hash{2})
+	require.NoError(t, flushAtPrecompileBoundary(db))
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	outer := db.Snapshot()
+	db.SetBalance(addr, uint256.NewInt(2), tracing.BalanceChangeUnspecified)
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+	require.Equal(t, uint256.NewInt(2), keeper.GetAccount(cache, addr).Balance)
+	db.RevertToSnapshot(outer)
+	require.Equal(t, uint256.NewInt(1), keeper.GetAccount(cache, addr).Balance)
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	require.NoError(t, keeper.SetAccount(cache, addr, statedb.Account{Balance: uint256.NewInt(3)}))
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 2, keeper.writes.setAccount)
+	require.Equal(t, uint256.NewInt(1), keeper.GetAccount(cache, addr).Balance)
+	require.Zero(t, keeper.writes.setState)
+}
+
+func TestIncrementalFlushRetainsSelfDestructProcessing(t *testing.T) {
+	ctx, keeper := newFlushTestContext(true)
+	addr, other := common.Address{1}, common.Address{2}
+	for _, account := range []common.Address{addr, other} {
+		require.NoError(t, keeper.SetAccount(ctx, account, statedb.Account{Balance: uint256.NewInt(1)}))
+	}
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	cache, err := db.GetCacheContext()
+	require.NoError(t, err)
+	db.SetState(other, common.Hash{1}, common.Hash{2})
+	require.NoError(t, flushAtPrecompileBoundary(db))
+
+	snapshot := db.Snapshot()
+	db.SelfDestruct(addr)
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Nil(t, keeper.GetAccount(cache, addr))
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.deleteAccount)
+	require.Equal(t, 1, keeper.writes.setAccount)
+
+	db.RevertToSnapshot(snapshot)
+	require.NotNil(t, keeper.GetAccount(cache, addr))
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.deleteAccount)
+	require.Zero(t, keeper.writes.setAccount)
+}
