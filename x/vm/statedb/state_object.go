@@ -3,7 +3,9 @@ package statedb
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -88,10 +90,9 @@ type stateObject struct {
 	code    []byte
 
 	// state storage
-	originStorage Storage
-	dirtyStorage  Storage
-	// overridden state, when not nil, replace the whole committed state,
-	// mainly to support the stateOverrides in eth_call.
+	originStorage   Storage
+	dirtyStorage    Storage
+	pendingStorage  map[common.Hash]struct{}
 	overrideStorage Storage
 
 	address common.Address
@@ -296,14 +297,37 @@ func (s *stateObject) SetState(key common.Hash, value common.Hash) common.Hash {
 	if prev == value {
 		return prev
 	}
-	// New value is different, update and journal the change
+	// Journal both the value and its pending status before applying the write.
+	_, wasPending := s.pendingStorage[key]
 	s.db.journal.append(storageChange{
-		account:  &s.address,
-		key:      key,
-		prevalue: prev,
+		account:    &s.address,
+		key:        key,
+		prevalue:   prev,
+		wasPending: wasPending,
 	})
 	s.setState(key, value)
+	s.markStoragePending(key)
 	return prev
+}
+
+func (s *stateObject) markStoragePending(key common.Hash) {
+	if s.pendingStorage == nil {
+		s.pendingStorage = make(map[common.Hash]struct{})
+	}
+	s.pendingStorage[key] = struct{}{}
+}
+
+// consumePendingStorage is called only after all pending slots for this object
+// have been flushed successfully. Moving the map avoids copying the keys.
+func (s *stateObject) consumePendingStorage() {
+	if len(s.pendingStorage) == 0 {
+		return
+	}
+	s.db.journal.append(storageFlushChange{
+		object:  s,
+		pending: s.pendingStorage,
+	})
+	s.pendingStorage = nil
 }
 
 // SetStorage overrides the entire contract storage for this state object.
@@ -313,8 +337,14 @@ func (s *stateObject) SetStorage(storage Storage) {
 	s.overrideStorage = storage
 	s.originStorage = make(Storage)
 	s.dirtyStorage = make(Storage)
+	s.pendingStorage = nil
 }
 
+func (s *stateObject) sortedPendingStorageKeys() []common.Hash {
+	return slices.SortedFunc(maps.Keys(s.pendingStorage), common.Hash.Cmp)
+}
+
+// setState updates dirty storage without registering a new pending write during rollback.
 func (s *stateObject) setState(key, value common.Hash) {
 	s.dirtyStorage[key] = value
 }

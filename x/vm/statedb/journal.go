@@ -18,6 +18,7 @@ package statedb
 
 import (
 	"bytes"
+	"maps"
 	"math/big"
 	"sort"
 
@@ -132,6 +133,11 @@ type (
 	storageChange struct {
 		account       *common.Address
 		key, prevalue common.Hash
+		wasPending    bool
+	}
+	storageFlushChange struct {
+		object  *stateObject
+		pending map[common.Hash]struct{}
 	}
 	transientStorageChange struct {
 		account       *common.Address
@@ -176,6 +182,7 @@ var (
 	_ JournalEntry = balanceChange{}
 	_ JournalEntry = nonceChange{}
 	_ JournalEntry = storageChange{}
+	_ JournalEntry = storageFlushChange{}
 	_ JournalEntry = transientStorageChange{}
 	_ JournalEntry = codeChange{}
 	_ JournalEntry = refundChange{}
@@ -259,11 +266,33 @@ func (ch codeChange) Dirtied() *common.Address {
 }
 
 func (ch storageChange) Revert(s *StateDB) {
-	s.getStateObject(*ch.account).setState(ch.key, ch.prevalue)
+	obj := s.getStateObject(*ch.account)
+	obj.setState(ch.key, ch.prevalue)
+	if ch.wasPending {
+		obj.markStoragePending(ch.key)
+	} else {
+		delete(obj.pendingStorage, ch.key)
+	}
 }
 
 func (ch storageChange) Dirtied() *common.Address {
 	return ch.account
+}
+
+func (ch storageFlushChange) Revert(s *StateDB) {
+	obj := ch.object
+	if s.stateObjects[obj.address] != obj {
+		return
+	}
+	if obj.pendingStorage == nil {
+		obj.pendingStorage = ch.pending
+		return
+	}
+	maps.Copy(obj.pendingStorage, ch.pending)
+}
+
+func (ch storageFlushChange) Dirtied() *common.Address {
+	return nil
 }
 
 func (ch transientStorageChange) Revert(s *StateDB) {

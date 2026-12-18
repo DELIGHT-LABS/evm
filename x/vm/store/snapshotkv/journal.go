@@ -3,10 +3,10 @@ package snapshotkv
 import (
 	"slices"
 
+	"github.com/cosmos/evm/x/vm/store/types"
+
 	"github.com/cosmos/cosmos-sdk/store/v2/cachekv"
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
-
-	"github.com/cosmos/evm/x/vm/store/types"
 )
 
 // journalStore keeps the SDK's iterator and read semantics at a fixed cache
@@ -14,12 +14,13 @@ import (
 // record per snapshot that actually changes it.
 type journalStore[V any] struct {
 	*cachekv.GStore[V]
-	parent   storetypes.GKVStore[V]
-	isZero   func(V) bool
-	valueLen func(V) int
-	dirty    map[string]int
-	undo     []change[V]
-	marks    []int
+	parent       storetypes.GKVStore[V]
+	isZero       func(V) bool
+	valueLen     func(V) int
+	dirty        map[string]int
+	undo         []change[V]
+	marks        []int
+	observeWrite func([]byte)
 }
 
 type change[V any] struct {
@@ -62,14 +63,25 @@ func (s *journalStore[V]) remember(key []byte) {
 	s.dirty[keyString] = depth
 }
 
+// SetWriteObserver registers a callback for successful writes to this journal.
+func (s *journalStore[V]) SetWriteObserver(observe func([]byte)) {
+	s.observeWrite = observe
+}
+
 func (s *journalStore[V]) Set(key []byte, value V) {
 	s.remember(key)
 	s.GStore.Set(key, value)
+	if s.observeWrite != nil {
+		s.observeWrite(key)
+	}
 }
 
 func (s *journalStore[V]) Delete(key []byte) {
 	s.remember(key)
 	s.GStore.Delete(key)
+	if s.observeWrite != nil {
+		s.observeWrite(key)
+	}
 }
 
 func (s *journalStore[V]) RevertToSnapshot(target int) {
