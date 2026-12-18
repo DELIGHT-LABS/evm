@@ -201,6 +201,10 @@ func TestIncrementalFlushWritesOnlyPendingSlots(t *testing.T) {
 	first, second := common.Hash{1}, common.Hash{2}
 	evmValue, nativeValue := common.Hash{11}, common.Hash{22}
 	require.NoError(t, keeper.SetAccount(ctx, addr, statedb.Account{Balance: uint256.NewInt(1)}))
+	var tracedSlots [][]byte
+	ctx = ctx.WithMultiStore(vmtracer.ObserveStoreWrites(ctx.MultiStore(), func(_ storetypes.StoreKey, key []byte) {
+		tracedSlots = append(tracedSlots, key)
+	}))
 	db := statedb.New(ctx, keeper, emptyTxConfig)
 	cache, err := db.GetCacheContext()
 	require.NoError(t, err)
@@ -212,7 +216,9 @@ func TestIncrementalFlushWritesOnlyPendingSlots(t *testing.T) {
 	require.NoError(t, flushAtPrecompileBoundary(db))
 	require.Zero(t, keeper.writes.setState)
 
+	tracedSlots = nil
 	keeper.SetState(cache, addr, first, nativeValue[:])
+	require.Equal(t, [][]byte{flushStorageKey(addr, first)}, tracedSlots)
 	keeper.writes = flushWrites{}
 	require.NoError(t, flushAtPrecompileBoundary(db))
 	require.Equal(t, 1, keeper.writes.setState)

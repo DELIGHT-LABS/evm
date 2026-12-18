@@ -14,13 +14,15 @@ import (
 // record per snapshot that actually changes it.
 type journalStore[V any] struct {
 	*cachekv.GStore[V]
-	parent       storetypes.GKVStore[V]
-	isZero       func(V) bool
-	valueLen     func(V) int
-	dirty        map[string]int
-	undo         []change[V]
-	marks        []int
-	observeWrite func([]byte)
+	parent              storetypes.GKVStore[V]
+	isZero              func(V) bool
+	valueLen            func(V) int
+	dirty               map[string]int
+	undo                []change[V]
+	marks               []int
+	observeWrite        func([]byte)
+	observeJournalWrite func([]byte)
+	overlay             types.JournalOverlay
 }
 
 type change[V any] struct {
@@ -31,22 +33,53 @@ type change[V any] struct {
 
 // NewJournalStore creates a snapshot store over a private SDK cache.
 func NewJournalStore[V any](parent storetypes.GKVStore[V], isZero func(V) bool, valueLen func(V) int) types.SnapshotKVStore {
-	return &journalStore[V]{
+	store := &journalStore[V]{
 		GStore: cachekv.NewGStore(parent, isZero, valueLen),
 		parent: parent, isZero: isZero, valueLen: valueLen,
 		dirty: make(map[string]int),
 	}
+	for cur := any(parent); cur != nil; {
+		if store.observeJournalWrite == nil {
+			if observer, ok := cur.(interface{ ObserveJournalWrite([]byte) }); ok {
+				store.observeJournalWrite = observer.ObserveJournalWrite
+			}
+		}
+		if store.overlay == nil {
+			if kvStore, ok := any(store).(storetypes.KVStore); ok {
+				if aware, ok := cur.(types.JournalAware); ok {
+					store.overlay = aware.WrapJournal(kvStore)
+				}
+			}
+		}
+		unwrapper, ok := cur.(interface{ UnwrapKVStore() storetypes.KVStore })
+		if !ok {
+			break
+		}
+		cur = unwrapper.UnwrapKVStore()
+	}
+	return store
 }
+
+func (s *journalStore[V]) JournalOverlay() types.JournalOverlay { return s.overlay }
 
 func (s *journalStore[V]) CurrentStore() storetypes.CacheWrap { return s }
 
 func (s *journalStore[V]) CacheWrap() storetypes.CacheWrap {
 	// Child writes must pass through Set/Delete so they are reversible too.
-	return cachekv.NewGStore[V](s, s.isZero, s.valueLen)
+	child := cachekv.NewGStore[V](s, s.isZero, s.valueLen)
+	if s.overlay != nil {
+		if kvChild, ok := any(child).(storetypes.CacheKVStore); ok {
+			return s.overlay.WrapChild(kvChild)
+		}
+	}
+	return child
 }
 
 func (s *journalStore[V]) Snapshot() int {
 	s.marks = append(s.marks, len(s.undo))
+	if s.overlay != nil {
+		s.overlay.Snapshot()
+	}
 	return len(s.marks) - 1
 }
 
@@ -70,15 +103,28 @@ func (s *journalStore[V]) SetWriteObserver(observe func([]byte)) {
 
 func (s *journalStore[V]) Set(key []byte, value V) {
 	s.remember(key)
-	s.GStore.Set(key, value)
-	if s.observeWrite != nil {
-		s.observeWrite(key)
+	if s.overlay != nil {
+		if bz, ok := any(value).([]byte); ok {
+			s.overlay.OnSet(key, bz)
+		}
 	}
+	s.GStore.Set(key, value)
+	s.notifyWrite(key)
 }
 
 func (s *journalStore[V]) Delete(key []byte) {
 	s.remember(key)
+	if s.overlay != nil {
+		s.overlay.OnDelete(key)
+	}
 	s.GStore.Delete(key)
+	s.notifyWrite(key)
+}
+
+func (s *journalStore[V]) notifyWrite(key []byte) {
+	if s.observeJournalWrite != nil {
+		s.observeJournalWrite(key)
+	}
 	if s.observeWrite != nil {
 		s.observeWrite(key)
 	}
@@ -102,6 +148,9 @@ func (s *journalStore[V]) RevertToSnapshot(target int) {
 	clear(s.undo[mark:])
 	s.undo = s.undo[:mark]
 	s.marks = s.marks[:target]
+	if s.overlay != nil {
+		s.overlay.RevertToSnapshot(target)
+	}
 }
 
 // Write publishes only surviving keys. Writing the read cache itself would
@@ -119,6 +168,9 @@ func (s *journalStore[V]) Write() {
 		} else {
 			s.parent.Set(k, value)
 		}
+	}
+	if s.overlay != nil {
+		s.overlay.Write()
 	}
 	s.GStore = cachekv.NewGStore(s.parent, s.isZero, s.valueLen)
 	clear(s.dirty)
