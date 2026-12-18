@@ -629,90 +629,116 @@ func (s *KeeperTestSuite) TestNestedCallEVMWithDataReusesTransactionTracing() {
 	s.Require().Equal(1, sessionPrecompile.enterCalls)
 }
 
+type nestedFlushBudgetTracer struct {
+	vmglobaltracer.Collector
+}
+
+func (nestedFlushBudgetTracer) UserOpPrecompileBudget() func() (uint64, bool, bool) {
+	return func() (uint64, bool, bool) { return 0, false, true }
+}
+
 func (s *KeeperTestSuite) TestNestedCallEVMWithDataClosesJournalAndSettlesGas() {
 	for _, revert := range []bool{false, true} {
-		s.Run(fmt.Sprintf("revert=%t", revert), func() {
-			// Setup: Call a storage-and-log fixture through a native precompile.
-			s.SetupTest()
-			ctx := s.Network.GetContext()
-			k := s.Network.App.GetEVMKeeper()
-			outer := common.HexToAddress("0xfffe")
-			child := common.HexToAddress("0xeeef")
-			precompile := &nestedCallEVMPrecompile{
-				Precompile: precompilecommon.Precompile{ContractAddress: outer},
-				keeper:     k,
-				target:     child,
-			}
-			k.RegisterStaticPrecompile(outer, precompile)
-			params := k.GetParams(ctx)
-			params.ActiveStaticPrecompiles = append(params.ActiveStaticPrecompiles, outer.String())
-			s.Require().NoError(k.SetParams(ctx, params))
+		var baselineGas uint64
+		var baselineEvents []string
+		for _, journal := range []bool{false, true} {
+			s.Run(fmt.Sprintf("revert=%t/journal=%t", revert, journal), func() {
+				// Setup: Call a storage-and-log fixture through a native precompile.
+				s.SetupTest()
+				ctx := s.Network.GetContext()
+				k := s.Network.App.GetEVMKeeper()
+				outer := common.HexToAddress("0xfffe")
+				child := common.HexToAddress("0xeeef")
+				precompile := &nestedCallEVMPrecompile{
+					Precompile: precompilecommon.Precompile{ContractAddress: outer},
+					keeper:     k,
+					target:     child,
+				}
+				k.RegisterStaticPrecompile(outer, precompile)
+				params := k.GetParams(ctx)
+				params.ActiveStaticPrecompiles = append(params.ActiveStaticPrecompiles, outer.String())
+				s.Require().NoError(k.SetParams(ctx, params))
 
-			// Write slot 0 and emit LOG0, then stop or revert.
-			code := common.FromHex("0x600160005560006000a0")
-			if revert {
-				code = append(code, common.FromHex("0x60006000fd")...)
-			} else {
-				code = append(code, byte(gethvm.STOP))
-			}
-			db := statedb.New(ctx, k, statedb.NewEmptyTxConfig())
-			db.SetCode(child, code, tracing.CodeChangeUnspecified)
-			s.Require().NoError(db.Commit())
+				// Write slot 0 and emit LOG0, then stop or revert.
+				code := common.FromHex("0x600160005560006000a0")
+				if revert {
+					code = append(code, common.FromHex("0x60006000fd")...)
+				} else {
+					code = append(code, byte(gethvm.STOP))
+				}
+				db := statedb.New(ctx, k, statedb.NewEmptyTxConfig())
+				db.SetCode(child, code, tracing.CodeChangeUnspecified)
+				s.Require().NoError(db.Commit())
 
-			var collectors []vmglobaltracer.Collector
-			k.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
-				ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, info)
-				collectors = append(collectors, tracer.(vmglobaltracer.Collector))
-				return ctx, tracer
+				var collectors []vmglobaltracer.Collector
+				k.SetGlobalTracerFactories(func(ctx sdk.Context, info vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+					ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, info)
+					collectors = append(collectors, tracer.(vmglobaltracer.Collector))
+					if journal {
+						return ctx, nestedFlushBudgetTracer{tracer.(vmglobaltracer.Collector)}
+					}
+					return ctx, tracer
+				})
+				tx, err := s.Factory.GenerateSignedMsgEthereumTx(s.Keyring.GetPrivKey(0), evmtypes.EvmTxArgs{
+					To: &outer, GasLimit: 150_000, GasPrice: big.NewInt(0),
+				})
+				s.Require().NoError(err)
+
+				// Cleanup: Remove the test's factory.
+				s.T().Cleanup(func() { k.SetGlobalTracerFactories() })
+
+				// Test: Execute the signed call through the outer and nested VMs.
+				eventStart := len(ctx.EventManager().Events())
+				response, err := k.ApplyTransaction(ctx.WithGasMeter(storetypes.NewGasMeter(200_000)), tx.AsTransaction())
+
+				// Assert: One collector closes both frames and the outer VM pays the native charge once.
+				s.Require().NoError(err)
+				s.Require().NotNil(response)
+				s.Require().Equal(revert, response.Failed())
+				var eventTypes []string
+				for _, event := range ctx.EventManager().Events()[eventStart:] {
+					eventTypes = append(eventTypes, event.Type)
+				}
+				if journal {
+					s.Require().Equal(baselineGas, response.GasUsed)
+					s.Require().Equal(baselineEvents, eventTypes)
+				} else {
+					baselineGas, baselineEvents = response.GasUsed, eventTypes
+				}
+				s.Require().Len(collectors, 1)
+				s.Require().NoError(collectors[0].Error())
+				trace := collectors[0].Observations()
+				s.Require().Len(trace, 5)
+				s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
+				s.Require().Equal(vmtracer.CallEnter, trace[1].Kind)
+				s.Require().Equal(child, trace[1].Target)
+				s.Require().Equal(trace[0].CallID, trace[1].ParentCallID)
+				s.Require().Equal(precompile.childGasLimit-ethparams.TxGas, trace[1].Gas)
+				s.Require().Equal(vmtracer.Log, trace[2].Kind)
+				s.Require().Equal(trace[1].CallID, trace[2].CallID)
+				s.Require().Equal(revert, trace[2].Status.Reverted)
+				s.Require().Equal(vmtracer.CallExit, trace[3].Kind)
+				s.Require().Equal(trace[1].CallID, trace[3].CallID)
+				s.Require().Equal(vmtracer.CallExit, trace[4].Kind)
+				s.Require().Equal(trace[0].CallID, trace[4].CallID)
+				s.Require().Equal(trace[4].Gas, precompile.childGasCharge)
+				s.Require().NotNil(precompile.childResponse)
+				state := statedb.New(ctx, k, statedb.NewEmptyTxConfig()).GetState(child, common.Hash{})
+				if revert {
+					s.Require().ErrorIs(precompile.childErr, evmtypes.ErrVMExecution)
+					s.Require().ErrorIs(trace[3].Err, gethvm.ErrExecutionReverted)
+					s.Require().Equal(precompile.childGasLimit, precompile.childGasCharge)
+					s.Require().Empty(response.Logs)
+					s.Require().Equal(common.Hash{}, state)
+				} else {
+					s.Require().NoError(precompile.childErr)
+					s.Require().True(trace[3].Status.Success)
+					s.Require().Equal(precompile.childResponse.GasUsed, precompile.childGasCharge)
+					s.Require().Len(response.Logs, 1)
+					s.Require().Equal(common.BigToHash(big.NewInt(1)), state)
+				}
 			})
-			tx, err := s.Factory.GenerateSignedMsgEthereumTx(s.Keyring.GetPrivKey(0), evmtypes.EvmTxArgs{
-				To: &outer, GasLimit: 150_000, GasPrice: big.NewInt(0),
-			})
-			s.Require().NoError(err)
-
-			// Cleanup: Remove the test's factory.
-			s.T().Cleanup(func() { k.SetGlobalTracerFactories() })
-
-			// Test: Execute the signed call through the outer and nested VMs.
-			response, err := k.ApplyTransaction(ctx.WithGasMeter(storetypes.NewGasMeter(200_000)), tx.AsTransaction())
-
-			// Assert: One collector closes both frames and the outer VM pays the native charge once.
-			s.Require().NoError(err)
-			s.Require().NotNil(response)
-			s.Require().Equal(revert, response.Failed())
-			s.Require().Len(collectors, 1)
-			s.Require().NoError(collectors[0].Error())
-			trace := collectors[0].Observations()
-			s.Require().Len(trace, 5)
-			s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
-			s.Require().Equal(vmtracer.CallEnter, trace[1].Kind)
-			s.Require().Equal(child, trace[1].Target)
-			s.Require().Equal(trace[0].CallID, trace[1].ParentCallID)
-			s.Require().Equal(precompile.childGasLimit-ethparams.TxGas, trace[1].Gas)
-			s.Require().Equal(vmtracer.Log, trace[2].Kind)
-			s.Require().Equal(trace[1].CallID, trace[2].CallID)
-			s.Require().Equal(revert, trace[2].Status.Reverted)
-			s.Require().Equal(vmtracer.CallExit, trace[3].Kind)
-			s.Require().Equal(trace[1].CallID, trace[3].CallID)
-			s.Require().Equal(vmtracer.CallExit, trace[4].Kind)
-			s.Require().Equal(trace[0].CallID, trace[4].CallID)
-			s.Require().Equal(trace[4].Gas, precompile.childGasCharge)
-			s.Require().NotNil(precompile.childResponse)
-			state := statedb.New(ctx, k, statedb.NewEmptyTxConfig()).GetState(child, common.Hash{})
-			if revert {
-				s.Require().ErrorIs(precompile.childErr, evmtypes.ErrVMExecution)
-				s.Require().ErrorIs(trace[3].Err, gethvm.ErrExecutionReverted)
-				s.Require().Equal(precompile.childGasLimit, precompile.childGasCharge)
-				s.Require().Empty(response.Logs)
-				s.Require().Equal(common.Hash{}, state)
-			} else {
-				s.Require().NoError(precompile.childErr)
-				s.Require().True(trace[3].Status.Success)
-				s.Require().Equal(precompile.childResponse.GasUsed, precompile.childGasCharge)
-				s.Require().Len(response.Logs, 1)
-				s.Require().Equal(common.BigToHash(big.NewInt(1)), state)
-			}
-		})
+		}
 	}
 }
 
