@@ -131,6 +131,55 @@ func TestSelfDestructMovementUsesEnclosingCall(t *testing.T) {
 	assertMarooTraceStructure(t, facts)
 }
 
+func TestCurrentCallStatusDuringCallExit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		streamOnly bool
+	}{
+		{name: "retained"},
+		{name: "stream_only", streamOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Setup: Read the active frame while each exit is being delivered.
+			c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{StreamOnly: tc.streamOnly})
+			require.NoError(t, err)
+			restore := c.SetCodeReader(func(common.Address) []byte { return nil })
+			var statuses []vmtracer.CallStatus
+			unsubscribe, err := c.Observe(func(e vmtracer.Observation) error {
+				if e.Kind == vmtracer.CallExit {
+					current, ok := c.CurrentCall()
+					require.True(t, ok)
+					require.Equal(t, e.CallID, current.CallID)
+					require.Equal(t, e.Status, current.Status)
+					statuses = append(statuses, current.Status)
+				}
+				return nil
+			})
+			require.NoError(t, err)
+
+			// Cleanup: Remove the observer and restore the code reader.
+			t.Cleanup(restore)
+			t.Cleanup(unsubscribe)
+
+			// Test: The parent handles its child's revert and succeeds.
+			hooks := c.Hooks()
+			hooks.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 1000, nil)
+			hooks.OnEnter(1, byte(vm.CALL), common.Address{}, common.Address{}, nil, 500, nil)
+			hooks.OnExit(1, nil, 100, vm.ErrExecutionReverted, true)
+			hooks.OnExit(0, nil, 200, nil, false)
+
+			// Assert: Each frame reports its own outcome before it leaves the stack.
+			require.NoError(t, c.Error())
+			require.Equal(t, []vmtracer.CallStatus{
+				{Exited: true, Reverted: true, Error: vm.ErrExecutionReverted},
+				{Exited: true, Success: true},
+			}, statuses)
+			_, active := c.CurrentCall()
+			require.False(t, active)
+		})
+	}
+}
+
 func TestCollectorErrorsAreSeparateFromEnforcement(t *testing.T) {
 	c := NewCollector()
 	c.Hooks().OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 100, nil)
