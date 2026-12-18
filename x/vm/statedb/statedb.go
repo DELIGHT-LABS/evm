@@ -53,7 +53,8 @@ type StateDB struct {
 	writeCache func()
 	// snapshotter is used for snapshot creation and revert
 	// this snapshot is used for precompile call
-	snapshotter vmstoretypes.Snapshotter
+	snapshotter     vmstoretypes.Snapshotter
+	flushingStorage bool
 
 	// Transient storage
 	transientStorage transientStorage
@@ -800,7 +801,7 @@ func (s *StateDB) Commit() error {
 	if s.writeCache != nil {
 		// fold the remaining dirty set into the precompile cache so the
 		// state changes are atomic.
-		if err := s.commitWithCtx(s.cacheCtx); err != nil {
+		if err := s.commitWithCtx(s.cacheCtx, false); err != nil {
 			return err
 		}
 		if err := s.burnDestroyedBalance(s.cacheCtx); err != nil {
@@ -812,7 +813,7 @@ func (s *StateDB) Commit() error {
 
 	// A private branch keeps the commit atomic and preserves any parent snapshots.
 	cacheCtx, writeCache := BranchContext(s.ctx)
-	if err := s.commitWithCtx(cacheCtx); err != nil {
+	if err := s.commitWithCtx(cacheCtx, false); err != nil {
 		return err
 	}
 	if err := s.burnDestroyedBalance(cacheCtx); err != nil {
@@ -826,7 +827,10 @@ func (s *StateDB) Commit() error {
 // This function is used before any precompile call to make sure the cacheCtx
 // is updated with the latest changes within the tx (StateDB's journal entries).
 func (s *StateDB) FlushToCacheCtx() error {
-	if err := s.commitWithCtx(s.cacheCtx); err != nil {
+	incremental := s.observeNativeStorageWrites()
+	s.flushingStorage = true
+	defer func() { s.flushingStorage = false }()
+	if err := s.commitWithCtx(s.cacheCtx, incremental); err != nil {
 		return err
 	}
 
@@ -839,7 +843,8 @@ func (s *StateDB) FlushToCacheCtx() error {
 
 // commitWithCtx writes the dirty states to keeper
 // using the provided context
-func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
+func (s *StateDB) commitWithCtx(ctx sdk.Context, incremental bool) error {
+	var flushed []*stateObject
 	sk, measureSupply := s.keeper.(supplyKeeper)
 	destroyed := new(big.Int)
 	for _, addr := range s.journal.sortedDirties() {
@@ -875,7 +880,16 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 				return errorsmod.Wrap(err, "failed to set account")
 			}
 
-			for _, key := range obj.dirtyStorage.SortedKeys() {
+			var keys []common.Hash
+			if incremental {
+				keys = obj.sortedPendingStorageKeys()
+				if len(keys) != 0 {
+					flushed = append(flushed, obj)
+				}
+			} else {
+				keys = obj.dirtyStorage.SortedKeys()
+			}
+			for _, key := range keys {
 				valueBytes := obj.dirtyStorage[key].Bytes()
 				if len(valueBytes) == 0 {
 					s.keeper.DeleteState(ctx, obj.Address(), key)
@@ -901,6 +915,9 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 			destroyed.Add(destroyed, s.destroyedBalance)
 		}
 		s.destroyedBalance = destroyed
+	}
+	for _, obj := range flushed {
+		obj.consumePendingStorage()
 	}
 	return nil
 }
