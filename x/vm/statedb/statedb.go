@@ -53,8 +53,10 @@ type StateDB struct {
 	writeCache func()
 	// snapshotter is used for snapshot creation and revert
 	// this snapshot is used for precompile call
-	snapshotter     vmstoretypes.Snapshotter
-	flushingStorage bool
+	snapshotter          vmstoretypes.Snapshotter
+	flushingStorage      bool
+	observesNativeWrites bool
+	nativeWrites         bool
 
 	// Transient storage
 	transientStorage transientStorage
@@ -801,7 +803,7 @@ func (s *StateDB) Commit() error {
 	if s.writeCache != nil {
 		// fold the remaining dirty set into the precompile cache so the
 		// state changes are atomic.
-		if err := s.commitWithCtx(s.cacheCtx, false); err != nil {
+		if err := s.commitWithCtx(s.cacheCtx, false, false); err != nil {
 			return err
 		}
 		if err := s.burnDestroyedBalance(s.cacheCtx); err != nil {
@@ -813,7 +815,7 @@ func (s *StateDB) Commit() error {
 
 	// A private branch keeps the commit atomic and preserves any parent snapshots.
 	cacheCtx, writeCache := BranchContext(s.ctx)
-	if err := s.commitWithCtx(cacheCtx, false); err != nil {
+	if err := s.commitWithCtx(cacheCtx, false, false); err != nil {
 		return err
 	}
 	if err := s.burnDestroyedBalance(cacheCtx); err != nil {
@@ -830,7 +832,7 @@ func (s *StateDB) FlushToCacheCtx() error {
 	incremental := s.observeNativeStorageWrites()
 	s.flushingStorage = true
 	defer func() { s.flushingStorage = false }()
-	if err := s.commitWithCtx(s.cacheCtx, incremental); err != nil {
+	if err := s.commitWithCtx(s.cacheCtx, incremental, incremental && s.canFlushPendingAccounts()); err != nil {
 		return err
 	}
 
@@ -843,11 +845,17 @@ func (s *StateDB) FlushToCacheCtx() error {
 
 // commitWithCtx writes the dirty states to keeper
 // using the provided context
-func (s *StateDB) commitWithCtx(ctx sdk.Context, incremental bool) error {
+func (s *StateDB) commitWithCtx(ctx sdk.Context, incrementalStorage, incrementalAccounts bool) error {
 	var flushed []*stateObject
 	sk, measureSupply := s.keeper.(supplyKeeper)
 	destroyed := new(big.Int)
-	for _, addr := range s.journal.sortedDirties() {
+	var accounts []common.Address
+	if incrementalAccounts {
+		accounts = s.journal.sortedPendingAccounts()
+	} else {
+		accounts = s.journal.sortedDirties()
+	}
+	for _, addr := range accounts {
 		obj := s.stateObjects[addr]
 		var balanceBefore *uint256.Int
 		if measureSupply {
@@ -881,7 +889,7 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context, incremental bool) error {
 			}
 
 			var keys []common.Hash
-			if incremental {
+			if incrementalStorage {
 				keys = obj.sortedPendingStorageKeys()
 				if len(keys) != 0 {
 					flushed = append(flushed, obj)
@@ -918,6 +926,9 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context, incremental bool) error {
 	}
 	for _, obj := range flushed {
 		obj.consumePendingStorage()
+	}
+	if incrementalAccounts {
+		s.journal.consumePendingAccounts(accounts)
 	}
 	return nil
 }
