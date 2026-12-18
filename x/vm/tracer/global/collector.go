@@ -535,6 +535,8 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 	}
 
 	if c.opts.StreamOnly {
+		top := len(c.activeFrames) - 1
+		c.activeFrames[top].Status = status
 		c.emitObservation(vmtracer.Observation{
 			Kind:     vmtracer.CallExit,
 			CallID:   id,
@@ -544,10 +546,8 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 			Err:      err,
 			Reverted: reverted,
 		})
-		if len(c.activeFrames) > 0 {
-			c.activeFrames[len(c.activeFrames)-1] = vmtracer.Observation{}
-			c.activeFrames = c.activeFrames[:len(c.activeFrames)-1]
-		}
+		c.activeFrames[top] = vmtracer.Observation{}
+		c.activeFrames = c.activeFrames[:top]
 		c.stack = c.stack[:len(c.stack)-1]
 		return
 	}
