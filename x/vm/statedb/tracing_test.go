@@ -99,3 +99,37 @@ func TestStateDBObservationsPreserveRevertedFacts(t *testing.T) {
 	require.Equal(t, expectedDigest, facts[4].LogDataDigest)
 	require.NoError(t, manager.ExecutionError())
 }
+
+type staticUserOpBudgetJournal struct {
+	vmglobal.Collector
+	index uint64
+}
+
+func (j staticUserOpBudgetJournal) UserOpPrecompileBudget() func() (uint64, bool, bool) {
+	return func() (uint64, bool, bool) { return j.index, false, true }
+}
+
+func TestDetachTracerManagerClearsUserOpBudgetResolver(t *testing.T) {
+	ctx, keeper := newFlushTestContext(false)
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	manager := vmtracer.New(nil)
+	manager.InstallGlobal(staticUserOpBudgetJournal{Collector: vmglobal.NewCollector(), index: 0})
+	db.AttachTracerManager(manager)
+
+	_, err := db.GetCacheContext()
+	require.NoError(t, err)
+
+	// Exhaust UserOp 0's precompile budget.
+	for range 20 {
+		snap := db.MultiStoreSnapshot()
+		require.NoError(t, db.AddPrecompileFn(snap))
+	}
+	snap := db.MultiStoreSnapshot()
+	require.Error(t, db.AddPrecompileFn(snap))
+	db.RevertMultiStore(snap)
+
+	// Detaching the top-level tracer clears the UserOp resolver so unscoped calls use the unscoped budget.
+	db.DetachTracerManager()
+	snap = db.MultiStoreSnapshot()
+	require.NoError(t, db.AddPrecompileFn(snap))
+}

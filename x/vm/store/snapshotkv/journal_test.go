@@ -45,3 +45,23 @@ func TestJournalNestedRollbackAndCommit(t *testing.T) {
 	require.Equal(t, []byte("survived"), base.Get(b))
 	require.Zero(t, s.Snapshot())
 }
+
+func TestJournalStoreValidationAndBounds(t *testing.T) {
+	base := dbm.NewMemDB()
+	parent := cachekv.NewStore(dbadapter.Store{DB: base})
+	s := snapshotkv.NewJournalStore(parent, storetypes.BytesIsZero, storetypes.BytesValueLen)
+	kv := s.CurrentStore().(storetypes.KVStore)
+
+	s.Snapshot()
+	require.Panics(t, func() { kv.Set([]byte("k"), nil) })
+	require.Panics(t, func() { kv.Set(nil, []byte("v")) })
+	require.Panics(t, func() { kv.Delete(nil) })
+
+	require.Panics(t, func() { s.RevertToSnapshot(-1) })
+	require.Panics(t, func() { s.RevertToSnapshot(1) })
+
+	s.Commit()
+	has, err := base.Has([]byte("k"))
+	require.NoError(t, err)
+	require.False(t, has, "panicking Set must not leave dirty entries")
+}

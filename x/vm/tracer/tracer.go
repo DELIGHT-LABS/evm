@@ -60,6 +60,7 @@ type Observation struct {
 	CodeAddress      common.Address
 	CodeAddressKnown bool
 	Input            []byte
+	InputTruncated   bool
 	InputDigest      [32]byte
 	HasInputDigest   bool
 	Value            *big.Int

@@ -1,6 +1,7 @@
 package snapshotkv
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/cosmos/evm/x/vm/store/types"
@@ -102,6 +103,12 @@ func (s *journalStore[V]) SetWriteObserver(observe func([]byte)) {
 }
 
 func (s *journalStore[V]) Set(key []byte, value V) {
+	if len(key) == 0 {
+		panic("key is nil or empty")
+	}
+	if s.isZero(value) {
+		panic("value is nil")
+	}
 	s.remember(key)
 	if s.overlay != nil {
 		if bz, ok := any(value).([]byte); ok {
@@ -113,6 +120,9 @@ func (s *journalStore[V]) Set(key []byte, value V) {
 }
 
 func (s *journalStore[V]) Delete(key []byte) {
+	if len(key) == 0 {
+		panic("key is nil or empty")
+	}
 	s.remember(key)
 	if s.overlay != nil {
 		s.overlay.OnDelete(key)
@@ -131,6 +141,9 @@ func (s *journalStore[V]) notifyWrite(key []byte) {
 }
 
 func (s *journalStore[V]) RevertToSnapshot(target int) {
+	if target < 0 || target >= len(s.marks) {
+		panic(fmt.Errorf("snapshot index %d out of bound [0..%d)", target, len(s.marks)))
+	}
 	mark := s.marks[target]
 	for i := len(s.undo) - 1; i >= mark; i-- {
 		ch := s.undo[i]

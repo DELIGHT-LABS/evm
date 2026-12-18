@@ -456,7 +456,7 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 
 	isERC20Call := isERC20TransferCall(typ, input)
 
-	storedInput, inputDigest, hasInputDigest := c.captureCallInput(depth, typ, from, to, input, isERC20Call)
+	storedInput, inputTruncated, inputDigest, hasInputDigest := c.captureCallInput(depth, typ, from, to, input, isERC20Call)
 
 	parent := c.currentObservationCall()
 	c.nextCall++
@@ -472,6 +472,7 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 		ExecutionAddress: to,
 		CodeAddress:      to,
 		Input:            storedInput,
+		InputTruncated:   inputTruncated,
 		InputDigest:      inputDigest,
 		HasInputDigest:   hasInputDigest,
 		Gas:              gas,
@@ -526,14 +527,15 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 	if isERC20Call {
 		erc20Input := storedInput
 		if len(erc20Input) > ERC20InputPrefixBytes {
-			erc20Input = erc20Input[:ERC20InputPrefixBytes]
+			erc20Input = c.copySmallInput(erc20Input[:ERC20InputPrefixBytes])
 		}
 		c.emitObservation(vmtracer.Observation{
-			Kind:   vmtracer.ERC20Call,
-			Caller: from,
-			Target: to,
-			Input:  erc20Input,
-			Opcode: typ,
+			Kind:           vmtracer.ERC20Call,
+			Caller:         from,
+			Target:         to,
+			Input:          erc20Input,
+			InputTruncated: len(erc20Input) < len(input),
+			Opcode:         typ,
 		})
 	}
 }
@@ -602,6 +604,7 @@ func (c *txTraceCollector) onExit(_ int, _ []byte, gas uint64, err error, revert
 		}
 		if len(in) > prefixLen {
 			c.events[f.index].Input = c.copySmallInput(in[:prefixLen])
+			c.events[f.index].InputTruncated = true
 		}
 	}
 
@@ -650,10 +653,10 @@ func isERC20TransferCall(opcode byte, input []byte) bool {
 		(bytes.Equal(input[:4], erc20TransferSelector) || bytes.Equal(input[:4], erc20TransferFromSelector))
 }
 
-func (c *txTraceCollector) captureCallInput(depth int, typ byte, from, to common.Address, input []byte, isERC20Call bool) ([]byte, [32]byte, bool) {
+func (c *txTraceCollector) captureCallInput(depth int, typ byte, from, to common.Address, input []byte, isERC20Call bool) ([]byte, bool, [32]byte, bool) {
 	var inputDigest [32]byte
 	hasInputDigest := false
-	if c.opts.InputDigestPredicate != nil && c.opts.InputDigestPredicate(depth, from, to, typ) {
+	if c.opts.InputDigestPredicate != nil && len(input) <= MaxFullInputBytes && c.opts.InputDigestPredicate(depth, from, to, typ) {
 		inputDigest = sha256.Sum256(input)
 		hasInputDigest = true
 	}
@@ -662,11 +665,13 @@ func (c *txTraceCollector) captureCallInput(depth int, typ byte, from, to common
 	case c.opts.FullInputPredicate != nil &&
 		c.opts.FullInputPredicate(depth, from, to, typ, input) &&
 		len(input) <= MaxFullInputBytes:
-		return bytes.Clone(input), inputDigest, hasInputDigest
+		return bytes.Clone(input), false, inputDigest, hasInputDigest
 	case isERC20Call:
-		return c.copySmallInput(input[:min(len(input), ERC20InputPrefixBytes)]), inputDigest, hasInputDigest
+		prefix := input[:min(len(input), ERC20InputPrefixBytes)]
+		return c.copySmallInput(prefix), len(prefix) < len(input), inputDigest, hasInputDigest
 	default:
-		return c.copySmallInput(input[:min(len(input), DefaultInputPrefixBytes)]), inputDigest, hasInputDigest
+		prefix := input[:min(len(input), DefaultInputPrefixBytes)]
+		return c.copySmallInput(prefix), len(prefix) < len(input), inputDigest, hasInputDigest
 	}
 }
 
