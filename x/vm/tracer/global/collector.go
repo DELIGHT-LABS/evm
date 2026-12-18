@@ -276,7 +276,7 @@ func (c *txTraceCollector) status(id uint64) vmtracer.CallStatus {
 // CurrentCall returns the active call's facts without requiring caller-side
 // stack reconstruction. It does not infer AA evidence.
 func (c *txTraceCollector) CurrentCall() (vmtracer.Observation, bool) {
-	if c == nil {
+	if c == nil || c.skippedDepth > 0 {
 		return vmtracer.Observation{}, false
 	}
 
@@ -422,6 +422,10 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 	if c == nil {
 		return
 	}
+	if c.budgetExceeded {
+		c.skippedDepth++
+		return
+	}
 
 	// geth's SELFDESTRUCT enter/exit pair is synthetic, not a call.
 	// Attribute the executed movement to the still-active enclosing call so the
@@ -530,8 +534,12 @@ func (c *txTraceCollector) onEnter(depth int, typ byte, from, to common.Address,
 	}
 }
 
-func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, reverted bool) {
+func (c *txTraceCollector) onExit(_ int, _ []byte, gas uint64, err error, reverted bool) {
 	if c == nil {
+		return
+	}
+	if c.skippedDepth > 0 {
+		c.skippedDepth--
 		return
 	}
 
@@ -592,7 +600,7 @@ func (c *txTraceCollector) onExit(_ int, output []byte, gas uint64, err error, r
 // RecordNativeTransfer is called only after the EVM Transfer function executes.
 // Balance callbacks are separate facts and are never tuple-deduplicated or paired.
 func (c *txTraceCollector) RecordNativeTransfer(from, to common.Address, value *big.Int) {
-	if c == nil || value == nil || value.Sign() == 0 {
+	if c == nil || c.budgetExceeded || value == nil || value.Sign() == 0 {
 		return
 	}
 
