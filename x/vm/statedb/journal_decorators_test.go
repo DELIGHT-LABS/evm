@@ -1,6 +1,7 @@
 package statedb_test
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -163,6 +164,47 @@ func TestJournalPreservesCombinedPrestateAndOverrideTracking(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(raw, &result))
 			assert.Equal(t, map[common.Hash]common.Hash{slot: updated}, result.Post[addr].Storage)
+		})
+	}
+}
+
+func TestNestedStateDBPreservesParentSnapshots(t *testing.T) {
+	for _, mode := range flushTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx, keeper := newFlushTestContext(mode.journal)
+			addr, slot := common.Address{1}, common.Hash{1}
+			initial, childVal := common.Hash{10}, common.Hash{20}
+			keeper.SetState(ctx, addr, slot, initial[:])
+
+			parent := statedb.New(ctx, keeper, emptyTxConfig)
+			parentCache, err := parent.GetCacheContext()
+			require.NoError(t, err)
+			snap := parent.MultiStoreSnapshot()
+
+			// Case 1: Normal nested child initializes its own cache without mutating parent snapshot depth.
+			nested := statedb.New(parentCache, keeper, emptyTxConfig)
+			nestedCache, err := nested.GetCacheContext()
+			require.NoError(t, err)
+			keeper.SetState(nestedCache, addr, slot, childVal[:])
+			require.NoError(t, nested.Commit())
+			require.Equal(t, childVal, keeper.GetState(parentCache, addr, slot))
+
+			// Case 2: Child with replaced Go context (scope dropped) commits without corrupting parent rollback.
+			detachedCtx := parentCache.WithContext(context.Background())
+			detached := statedb.New(detachedCtx, keeper, emptyTxConfig)
+			detachedCache, err := detached.GetCacheContext()
+			require.NoError(t, err)
+			otherSlot := common.Hash{2}
+			keeper.SetState(detachedCache, addr, otherSlot, childVal[:])
+			require.NoError(t, detached.Commit())
+			require.Equal(t, childVal, keeper.GetState(parentCache, addr, otherSlot))
+
+			// Parent rollback must cleanly revert both child commits without panicking.
+			require.NotPanics(t, func() {
+				parent.RevertMultiStore(snap)
+			})
+			require.Equal(t, initial, keeper.GetState(parentCache, addr, slot))
+			require.Equal(t, common.Hash{}, keeper.GetState(parentCache, addr, otherSlot))
 		})
 	}
 }
