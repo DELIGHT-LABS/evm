@@ -61,6 +61,14 @@ type traceKVStore struct {
 	observe func(storetypes.StoreKey, []byte)
 }
 
+func (s *traceKVStore) ObserveJournalWrite(key []byte) {
+	s.observe(s.key, key)
+}
+
+func (s *traceKVStore) UnwrapKVStore() storetypes.KVStore {
+	return s.KVStore
+}
+
 func (s *traceKVStore) Set(key, value []byte) {
 	s.observe(s.key, key)
 	s.KVStore.Set(key, value)
