@@ -11,6 +11,7 @@ import (
 )
 
 // RevertDataCarrier keeps existing chain precompiles on the shared VM error contract.
+//
 // Deprecated: use evmtypes.RevertDataCarrier.
 type RevertDataCarrier = evmtypes.RevertDataCarrier
 

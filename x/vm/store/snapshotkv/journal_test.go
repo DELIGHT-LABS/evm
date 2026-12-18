@@ -6,11 +6,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dbm "github.com/cosmos/cosmos-db"
+	"github.com/cosmos/evm/x/vm/store/snapshotkv"
+
 	"github.com/cosmos/cosmos-sdk/store/v2/cachekv"
 	"github.com/cosmos/cosmos-sdk/store/v2/dbadapter"
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
-
-	"github.com/cosmos/evm/x/vm/store/snapshotkv"
 )
 
 func TestJournalNestedRollbackAndCommit(t *testing.T) {
