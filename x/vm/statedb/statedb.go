@@ -304,11 +304,7 @@ func (s *StateDB) cache() error {
 	if s.ctx.MultiStore() == nil {
 		return errors.New("ctx has no multi store")
 	}
-	if s.nestedPrecompile && s.precompileScope.journalEnabled {
-		s.cacheCtx, _ = BranchContext(s.ctx)
-	} else {
-		s.cacheCtx, _ = s.ctx.CacheContext()
-	}
+	s.cacheCtx, _ = BranchContext(s.ctx)
 
 	// Get KVStores for modules wired to app
 	cms := s.cacheCtx.MultiStore()
