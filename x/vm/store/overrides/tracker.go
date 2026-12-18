@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
 	"github.com/cosmos/evm/x/vm/types"
 
 	"cosmossdk.io/collections"
@@ -87,11 +88,30 @@ func (w *StorageWrites) ForEachSlot(addr common.Address, visit func(common.Hash)
 	}
 }
 
-func StorageWritesFor(store storetypes.KVStore) *StorageWrites {
-	if cache, ok := store.(*trackedCache); ok {
-		return &cache.writes
+func resolveTracked(store storetypes.KVStore) (*Tracker, *StorageWrites, func(common.Address, Fields)) {
+	for cur := store; cur != nil; {
+		switch s := cur.(type) {
+		case *trackedCache:
+			return s.tracker, &s.writes, func(addr common.Address, flags Fields) {
+				s.writes.fields[addr] |= flags
+			}
+		case interface{ JournalOverlay() vmstoretypes.JournalOverlay }:
+			if overlay, ok := s.JournalOverlay().(*journalOverlay); ok && overlay != nil {
+				return overlay.parent.tracker, &overlay.writes, overlay.recordField
+			}
+		}
+		unwrapper, ok := cur.(interface{ UnwrapKVStore() storetypes.KVStore })
+		if !ok {
+			break
+		}
+		cur = unwrapper.UnwrapKVStore()
 	}
-	return nil
+	return nil, nil, nil
+}
+
+func StorageWritesFor(store storetypes.KVStore) *StorageWrites {
+	_, writes, _ := resolveTracked(store)
+	return writes
 }
 
 func (w *StorageWrites) merge(child StorageWrites) {
@@ -146,11 +166,11 @@ func (s *Tracker) CacheWrap() storetypes.CacheWrap { return s.CacheMultiStore() 
 
 func (s *Tracker) CollectWrites(finalStore storetypes.MultiStore) error {
 	for key := range s.stores {
-		store, ok := finalStore.GetKVStore(key).(*trackedCache)
-		if !ok {
+		writes := StorageWritesFor(finalStore.GetKVStore(key))
+		if writes == nil {
 			return fmt.Errorf("trace final %s store lost its override tracker", key.Name())
 		}
-		for writes := &store.writes; writes != nil; writes = writes.parent {
+		for ; writes != nil; writes = writes.parent {
 			s.final.merge(*writes)
 		}
 	}
@@ -181,13 +201,13 @@ func (s *Tracker) DeletedSlots(addr common.Address) map[common.Hash]common.Hash 
 // ViewFields resolves overrides against the current cache and its ancestors,
 // without publishing writes or including discarded sibling caches.
 func ViewFields(ms storetypes.MultiStore, key storetypes.StoreKey, addr common.Address) Fields {
-	cache, ok := ms.GetKVStore(key).(*trackedCache)
-	if !ok {
+	tracker, _, _ := resolveTracked(ms.GetKVStore(key))
+	if tracker == nil {
 		// A standalone overlay has no tracked SDK invalidations.
 		return TrackBalance | TrackNonce | TrackCode | TrackStorage
 	}
-	fields := cache.tracker.config.Overrides[addr]
-	for key := range cache.tracker.stores {
+	fields := tracker.config.Overrides[addr]
+	for key := range tracker.stores {
 		if fields == 0 {
 			break
 		}
@@ -211,20 +231,31 @@ type trackedKVStore struct {
 
 type trackedCache struct {
 	*trackedKVStore
-	write func()
+	write  func()
+	onSave func(StorageWrites)
+}
+
+func (s *trackedKVStore) UnwrapKVStore() storetypes.KVStore { return s.KVStore }
+
+func (s *trackedKVStore) WrapJournal(store storetypes.KVStore) vmstoretypes.JournalOverlay {
+	return &journalOverlay{
+		store:  store,
+		parent: s,
+		writes: newStorageWrites(&s.writes),
+	}
 }
 
 // RecordFields distinguishes explicit journal assignments from incidental SDK writes.
 func RecordFields(ctx sdk.Context, key storetypes.StoreKey, addr common.Address, fields Fields) {
-	if cache, ok := ctx.MultiStore().GetKVStore(key).(*trackedCache); ok && cache.tracker.config.Overrides[addr]&fields != 0 {
-		cache.writes.fields[addr] |= fields
+	if tracker, _, record := resolveTracked(ctx.MultiStore().GetKVStore(key)); tracker != nil && tracker.config.Overrides[addr]&fields != 0 {
+		record(addr, fields)
 	}
 }
 
 // RecordDeletion also invalidates virtual accounts with no SDK key to delete.
 func RecordDeletion(ctx sdk.Context, key storetypes.StoreKey, addr common.Address) {
-	if cache, ok := ctx.MultiStore().GetKVStore(key).(*trackedCache); ok && cache.tracker.config.Overrides[addr] != 0 {
-		cache.writes.fields[addr] |= deletedAccount
+	if tracker, _, record := resolveTracked(ctx.MultiStore().GetKVStore(key)); tracker != nil && tracker.config.Overrides[addr] != 0 {
+		record(addr, deletedAccount)
 	}
 }
 
@@ -236,8 +267,141 @@ func (s *trackedKVStore) CacheWrap() storetypes.CacheWrap {
 
 func (s *trackedCache) Write() {
 	s.write()
-	s.writes.parent.merge(s.writes)
+	if s.onSave != nil {
+		s.onSave(s.writes)
+	} else {
+		s.writes.parent.merge(s.writes)
+	}
 	s.writes = newStorageWrites(s.writes.parent)
+}
+
+type writeUndo struct {
+	addr       common.Address
+	prevFields Fields
+	hadFields  bool
+	slot       common.Hash
+	isSlot     bool
+	prevErr    error
+	isErr      bool
+}
+
+type journalOverlay struct {
+	store  storetypes.KVStore
+	parent *trackedKVStore
+	writes StorageWrites
+	marks  []int
+	undo   []writeUndo
+}
+
+func (o *journalOverlay) recordField(addr common.Address, flags Fields) {
+	prev, existed := o.writes.fields[addr]
+	next := prev | flags
+	if existed && next == prev {
+		return
+	}
+	if len(o.marks) > 0 {
+		o.undo = append(o.undo, writeUndo{addr: addr, prevFields: prev, hadFields: existed})
+	}
+	o.writes.fields[addr] = next
+}
+
+func (o *journalOverlay) recordSlot(addr common.Address, slot common.Hash) {
+	slots := o.writes.ensureSlots(addr)
+	if _, exists := slots[slot]; exists {
+		return
+	}
+	if len(o.marks) > 0 {
+		o.undo = append(o.undo, writeUndo{addr: addr, slot: slot, isSlot: true})
+	}
+	slots[slot] = struct{}{}
+}
+
+func (o *journalOverlay) recordErr(err error) {
+	if o.writes.err != nil || err == nil {
+		return
+	}
+	if len(o.marks) > 0 {
+		o.undo = append(o.undo, writeUndo{isErr: true, prevErr: o.writes.err})
+	}
+	o.writes.err = err
+}
+
+func (o *journalOverlay) mergeChild(child StorageWrites) {
+	for addr, slots := range child.slots {
+		for slot := range slots {
+			o.recordSlot(addr, slot)
+		}
+	}
+	for addr, flags := range child.fields {
+		o.recordField(addr, flags)
+	}
+	if child.err != nil {
+		o.recordErr(child.err)
+	}
+}
+
+func (o *journalOverlay) OnSet(key, value []byte) {
+	o.observe(key, value)
+}
+
+func (o *journalOverlay) OnDelete(key []byte) {
+	o.observe(key, nil)
+}
+
+func (o *journalOverlay) Snapshot() int {
+	o.marks = append(o.marks, len(o.undo))
+	return len(o.marks) - 1
+}
+
+func (o *journalOverlay) RevertToSnapshot(target int) {
+	mark := o.marks[target]
+	for i := len(o.undo) - 1; i >= mark; i-- {
+		u := o.undo[i]
+		switch {
+		case u.isErr:
+			o.writes.err = u.prevErr
+		case u.isSlot:
+			if slots := o.writes.slots[u.addr]; slots != nil {
+				delete(slots, u.slot)
+				if len(slots) == 0 {
+					delete(o.writes.slots, u.addr)
+				}
+			}
+		default:
+			if !u.hadFields {
+				delete(o.writes.fields, u.addr)
+			} else {
+				o.writes.fields[u.addr] = u.prevFields
+			}
+		}
+	}
+	clear(o.undo[mark:])
+	o.undo = o.undo[:mark]
+	o.marks = o.marks[:target]
+}
+
+func (o *journalOverlay) Write() {
+	o.parent.writes.merge(o.writes)
+	o.writes = newStorageWrites(&o.parent.writes)
+	o.undo, o.marks = nil, nil
+}
+
+func (o *journalOverlay) WrapChild(child storetypes.CacheKVStore) storetypes.CacheWrap {
+	tracked := &trackedKVStore{
+		KVStore: child,
+		key:     o.parent.key,
+		tracker: o.parent.tracker,
+		writes:  newStorageWrites(&o.writes),
+	}
+	return &trackedCache{
+		trackedKVStore: tracked,
+		write:          child.Write,
+		onSave:         o.mergeChild,
+	}
+}
+
+func (o *journalOverlay) observe(key, value []byte) {
+	observeWrite(o.parent.tracker, o.parent.key, o.store.Get, key, value, o.recordField, o.recordSlot, o.recordErr)
 }
 
 func (s *trackedKVStore) Set(key, value []byte) {
@@ -251,33 +415,54 @@ func (s *trackedKVStore) Delete(key []byte) {
 }
 
 func (s *trackedKVStore) observe(key, value []byte) {
-	switch s.key.Name() {
+	observeWrite(
+		s.tracker,
+		s.key,
+		s.Get,
+		key,
+		value,
+		func(addr common.Address, flags Fields) { s.writes.fields[addr] |= flags },
+		func(addr common.Address, slot common.Hash) { s.writes.ensureSlots(addr)[slot] = struct{}{} },
+		func(err error) { s.writes.err = err },
+	)
+}
+
+func observeWrite(
+	tracker *Tracker,
+	storeKey storetypes.StoreKey,
+	get func([]byte) []byte,
+	key, value []byte,
+	recordField func(common.Address, Fields),
+	recordSlot func(common.Address, common.Hash),
+	recordErr func(error),
+) {
+	switch storeKey.Name() {
 	case authtypes.StoreKey:
 		raw, ok := bytes.CutPrefix(key, authtypes.AddressStoreKeyPrefix.Bytes())
 		if ok && len(raw) == common.AddressLength {
-			s.observeAccount(common.BytesToAddress(raw), key, value)
+			observeAccount(tracker, get, common.BytesToAddress(raw), key, value, recordField, recordErr)
 		}
 	case banktypes.StoreKey:
 		addr, ok, err := BalanceKeyAddress(key)
 		if err != nil {
-			s.writes.err = err
+			recordErr(err)
 			return
 		}
-		if ok && s.tracker.config.Overrides[addr]&TrackBalance != 0 && !bytes.Equal(s.Get(key), value) {
-			s.writes.fields[addr] |= TrackBalance
+		if ok && tracker.config.Overrides[addr]&TrackBalance != 0 && !bytes.Equal(get(key), value) {
+			recordField(addr, TrackBalance)
 		}
 	default:
 		if raw, ok := bytes.CutPrefix(key, types.KeyPrefixStorage); ok && len(raw) == common.AddressLength+common.HashLength {
 			addr := common.Address(raw[:common.AddressLength])
-			if s.tracker.config.Overrides[addr]&TrackStorage != 0 {
-				s.writes.ensureSlots(addr)[common.Hash(raw[common.AddressLength:])] = struct{}{}
+			if tracker.config.Overrides[addr]&TrackStorage != 0 {
+				recordSlot(addr, common.Hash(raw[common.AddressLength:]))
 			}
 			return
 		}
 		if raw, ok := bytes.CutPrefix(key, types.KeyPrefixCodeHash); ok && len(raw) == common.AddressLength {
 			addr := common.BytesToAddress(raw)
-			if s.tracker.config.Overrides[addr]&TrackCode != 0 && codeHash(s.Get(key)) != codeHash(value) {
-				s.writes.fields[addr] |= TrackCode
+			if tracker.config.Overrides[addr]&TrackCode != 0 && codeHash(get(key)) != codeHash(value) {
+				recordField(addr, TrackCode)
 			}
 		}
 	}
@@ -308,30 +493,37 @@ func codeHash(value []byte) common.Hash {
 
 // Auth records contain more than the nonce. In particular, changing locked
 // vesting coins changes the balance visible to the EVM without a bank write.
-func (s *trackedKVStore) observeAccount(addr common.Address, key, value []byte) {
-	fields := s.tracker.config.Overrides[addr]
+func observeAccount(
+	tracker *Tracker,
+	get func([]byte) []byte,
+	addr common.Address,
+	key, value []byte,
+	recordField func(common.Address, Fields),
+	recordErr func(error),
+) {
+	fields := tracker.config.Overrides[addr]
 	if fields == 0 {
 		return
 	}
 	if value == nil {
-		s.writes.fields[addr] |= deletedAccount
+		recordField(addr, deletedAccount)
 		return
 	}
 	if fields&(TrackNonce|TrackBalance) == 0 {
 		return
 	}
-	prior := s.Get(key)
+	prior := get(key)
 	if bytes.Equal(prior, value) {
 		return
 	}
-	before, err := decodeAccount(s.tracker.config.Codec, prior)
+	before, err := decodeAccount(tracker.config.Codec, prior)
 	if err != nil {
-		s.writes.err = err
+		recordErr(err)
 		return
 	}
-	after, err := decodeAccount(s.tracker.config.Codec, value)
+	after, err := decodeAccount(tracker.config.Codec, value)
 	if err != nil {
-		s.writes.err = err
+		recordErr(err)
 		return
 	}
 	var sequence uint64
@@ -339,10 +531,10 @@ func (s *trackedKVStore) observeAccount(addr common.Address, key, value []byte) 
 		sequence = before.GetSequence()
 	}
 	if fields&TrackNonce != 0 && sequence != after.GetSequence() {
-		s.writes.fields[addr] |= TrackNonce
+		recordField(addr, TrackNonce)
 	}
-	if fields&TrackBalance != 0 && !lockedBalance(before, s.tracker.blockTime).Equal(lockedBalance(after, s.tracker.blockTime)) {
-		s.writes.fields[addr] |= TrackBalance
+	if fields&TrackBalance != 0 && !lockedBalance(before, tracker.blockTime).Equal(lockedBalance(after, tracker.blockTime)) {
+		recordField(addr, TrackBalance)
 	}
 }
 
