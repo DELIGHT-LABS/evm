@@ -300,6 +300,7 @@ func (c *txTraceCollector) CurrentCall() (vmtracer.Observation, bool) {
 
 // Observe subscribes to the same observations stored in the journal. It can be
 // installed at a precompile boundary; no separate collector or identity exists.
+// Each subscriber receives its own copy of the observation data.
 func (c *txTraceCollector) Observe(fn vmtracer.Observer) (func(), error) {
 	if c == nil || fn == nil {
 		return nil, errors.New("observations not enabled or nil observer")
@@ -408,11 +409,15 @@ func (c *txTraceCollector) emitObservation(e vmtracer.Observation) bool {
 	case 0:
 	case 1:
 		sub := c.subscribers[0]
-		c.LatchError(sub.fn(cloneObservationValues(e)))
+		// captureLog owns the payload, so a single stream-only subscriber can take it directly.
+		if !c.opts.StreamOnly || e.Kind != vmtracer.Log {
+			e = cloneObservation(e)
+		}
+		c.LatchError(sub.fn(e))
 	default:
 		subscribers := append([]observationSubscriber(nil), c.subscribers...)
 		for _, sub := range subscribers {
-			c.LatchError(sub.fn(cloneObservationValues(e)))
+			c.LatchError(sub.fn(cloneObservation(e)))
 		}
 	}
 	return true

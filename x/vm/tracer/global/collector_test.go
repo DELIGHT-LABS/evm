@@ -546,6 +546,100 @@ func TestSingleSubscriberSnapshotSemantics(t *testing.T) {
 	require.Equal(t, 1, secondCalls)
 }
 
+func TestSubscriberMutationsAreIsolated(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		streamOnly bool
+	}{
+		{name: "retained"},
+		{name: "stream only", streamOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewCollectorWithOptions(10, CollectorOptions{StreamOnly: tc.streamOnly})
+			require.NoError(t, err)
+			c.SetCodeReader(func(common.Address) []byte { return nil })
+			_, err = c.Observe(func(e vmtracer.Observation) error {
+				switch e.Kind {
+				case vmtracer.CallEnter:
+					e.Input[0] = 0xff
+				case vmtracer.Log:
+					e.Log.Address = common.Address{}
+					e.Log.Topics[0] = common.Hash{}
+					e.Log.Data[0] = 0xff
+				}
+				return nil
+			})
+			require.NoError(t, err)
+
+			from, to := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
+			input := []byte{1, 2, 3, 4}
+			hooks := c.Hooks()
+			hooks.OnEnter(0, byte(vm.CALL), from, to, input, 1000, nil)
+			current, ok := c.CurrentCall()
+			require.True(t, ok)
+			require.Equal(t, input, current.Input)
+
+			var received []vmtracer.Observation
+			_, err = c.Observe(func(e vmtracer.Observation) error {
+				received = append(received, e)
+				return nil
+			})
+			require.NoError(t, err)
+			hooks.OnEnter(1, byte(vm.CALL), to, from, input, 500, nil)
+			log := transferLog(to, from, to, 3)
+			hooks.OnLog(log)
+			hooks.OnExit(1, nil, 100, nil, false)
+			hooks.OnExit(0, nil, 200, nil, false)
+
+			require.Len(t, received, 4)
+			require.Equal(t, input, received[0].Input)
+			require.Equal(t, log, received[1].Log)
+			if !tc.streamOnly {
+				observations := c.Observations()
+				require.Len(t, observations, 5)
+				require.Equal(t, input, observations[0].Input)
+				require.Equal(t, input, observations[1].Input)
+				require.Equal(t, log, observations[2].Log)
+			}
+		})
+	}
+}
+
+func TestSingleStreamSubscriberOwnsLogPayload(t *testing.T) {
+	c, err := NewCollectorWithOptions(10, CollectorOptions{StreamOnly: true})
+	require.NoError(t, err)
+	c.SetCodeReader(func(common.Address) []byte { return nil })
+	var received []*ethtypes.Log
+	_, err = c.Observe(func(e vmtracer.Observation) error {
+		if e.Kind == vmtracer.Log {
+			received = append(received, e.Log)
+			marker := byte(len(received))
+			e.Log.Data[0] = marker
+			e.Log.Topics[0] = common.Hash{marker}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	from, to := common.HexToAddress("0xaa"), common.HexToAddress("0xbb")
+	log := transferLog(to, from, to, 7)
+	originalTopic := log.Topics[0]
+	hooks := c.Hooks()
+	hooks.OnEnter(0, byte(vm.CALL), from, to, nil, 1000, nil)
+	hooks.OnLog(log)
+	hooks.OnLog(log)
+	hooks.OnExit(0, nil, 500, nil, false)
+
+	require.Len(t, received, 2)
+	require.Equal(t, byte(1), received[0].Data[0])
+	require.Equal(t, byte(2), received[1].Data[0])
+	require.Equal(t, common.Hash{1}, received[0].Topics[0])
+	require.Equal(t, common.Hash{2}, received[1].Topics[0])
+	require.Equal(t, byte(0), log.Data[0])
+	require.Equal(t, originalTopic, log.Topics[0])
+	require.NoError(t, c.Error())
+}
+
 func TestSkipBalanceChangesAndInputSlabIsolation(t *testing.T) {
 	c, err := NewCollectorWithOptions(DefaultObservationBudget, CollectorOptions{
 		StreamOnly:         true,
