@@ -95,7 +95,9 @@ func resolveTracked(store storetypes.KVStore) (*Tracker, *StorageWrites, func(co
 			return s.tracker, &s.writes, func(addr common.Address, flags Fields) {
 				s.writes.fields[addr] |= flags
 			}
-		case interface{ JournalOverlay() vmstoretypes.JournalOverlay }:
+		case interface {
+			JournalOverlay() vmstoretypes.JournalOverlay
+		}:
 			if overlay, ok := s.JournalOverlay().(*journalOverlay); ok && overlay != nil {
 				return overlay.parent.tracker, &overlay.writes, overlay.recordField
 			}

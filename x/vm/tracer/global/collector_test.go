@@ -678,7 +678,7 @@ func TestSingleStreamSubscriberOwnsLogPayload(t *testing.T) {
 	_, err = c.Observe(func(e vmtracer.Observation) error {
 		if e.Kind == vmtracer.Log {
 			received = append(received, e.Log)
-			marker := byte(len(received))
+			marker := byte(len(received) & 0xff)
 			e.Log.Data[0] = marker
 			e.Log.Topics[0] = common.Hash{marker}
 		}
@@ -733,8 +733,8 @@ func TestSkipBalanceChangesAndInputSlabIsolation(t *testing.T) {
 
 	require.Len(t, inputs, 2)
 	// Appending to the first 3-index slab slice must not corrupt the second slice.
-	extended := append(inputs[0], 0xff)
-	require.Equal(t, []byte{0x11, 0x22, 0x33, 0x44, 0xff}, extended)
+	inputs[0] = append(inputs[0], 0xff)
+	require.Equal(t, []byte{0x11, 0x22, 0x33, 0x44, 0xff}, inputs[0])
 	require.Equal(t, []byte{0xaa, 0xbb, 0xcc, 0xdd}, inputs[1])
 
 	// Direct copySmallInput check: cap must equal len ([:n:n]) so append cannot overwrite adjacent slab bytes.
@@ -742,7 +742,8 @@ func TestSkipBalanceChangesAndInputSlabIsolation(t *testing.T) {
 	first := raw.copySmallInput([]byte{1, 2, 3, 4})
 	second := raw.copySmallInput([]byte{5, 6, 7, 8})
 	require.Equal(t, 4, cap(first))
-	_ = append(first, 0x99)
+	first = append(first, 0x99)
+	require.Equal(t, []byte{1, 2, 3, 4, 0x99}, first)
 	require.Equal(t, []byte{5, 6, 7, 8}, second)
 }
 
