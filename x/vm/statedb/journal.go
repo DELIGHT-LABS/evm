@@ -291,7 +291,20 @@ func (ch destroyedBalanceChange) Dirtied() *common.Address {
 }
 
 func (ch addLogChange) Revert(s *StateDB) {
-	s.logs = s.logs[:len(s.logs)-1]
+	last := len(s.logs) - 1
+	addr := s.logs[last].Address
+	s.logs[last] = nil
+	s.logs = s.logs[:last]
+
+	// Journal entries unwind in reverse emission order for both slices.
+	logs := s.logsByAddress[addr]
+	last = len(logs) - 1
+	logs[last] = nil
+	if last == 0 {
+		delete(s.logsByAddress, addr)
+	} else {
+		s.logsByAddress[addr] = logs[:last]
+	}
 }
 
 func (ch addLogChange) Dirtied() *common.Address {

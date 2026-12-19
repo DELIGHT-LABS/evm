@@ -73,7 +73,8 @@ type StateDB struct {
 	refund uint64
 
 	// Per-transaction logs
-	logs []*ethtypes.Log
+	logs          []*ethtypes.Log
+	logsByAddress map[common.Address][]*ethtypes.Log
 
 	// Per-transaction access list
 	accessList *accessList
@@ -329,21 +330,36 @@ func (s *StateDB) cache() error {
 	return nil
 }
 
-// AddLog adds a log, called by evm.
+// AddLog records an EVM log. Its address must not change after insertion
+// because journal rollback uses it to locate the address index entry.
 func (s *StateDB) AddLog(log *ethtypes.Log) {
 	s.journal.append(addLogChange{})
 
 	log.TxIndex = s.txConfig.TxIndex
 	log.Index = uint(len(s.logs))
 	s.logs = append(s.logs, log)
+	if s.logsByAddress == nil {
+		s.logsByAddress = make(map[common.Address][]*ethtypes.Log)
+	}
+	s.logsByAddress[log.Address] = append(s.logsByAddress[log.Address], log)
 	if hooks := s.tracingHooks(); hooks != nil && hooks.OnLog != nil {
 		hooks.OnLog(log)
 	}
 }
 
-// Logs returns the logs of current transaction.
+// Logs returns the current transaction's logs. Treat the slice and logs as read-only.
 func (s *StateDB) Logs() []*ethtypes.Log {
 	return s.logs
+}
+
+// LogsByAddress returns the surviving logs emitted by addr in transaction order,
+// or nil if s is nil or no logs match. The slice and its logs are read-only
+// and must not be retained across StateDB changes.
+func (s *StateDB) LogsByAddress(addr common.Address) []*ethtypes.Log {
+	if s == nil {
+		return nil
+	}
+	return s.logsByAddress[addr]
 }
 
 // AddRefund adds gas to the refund counter
