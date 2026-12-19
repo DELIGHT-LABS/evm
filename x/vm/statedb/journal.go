@@ -18,7 +18,9 @@ package statedb
 
 import (
 	"bytes"
+	"maps"
 	"math/big"
+	"slices"
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -43,8 +45,14 @@ type JournalEntry interface {
 // commit. These are tracked to be able to be reverted in the case of an execution
 // exception or request for reversal.
 type journal struct {
-	entries []JournalEntry         // Current changes tracked by the journal
-	dirties map[common.Address]int // Dirty accounts and the number of changes
+	entries         []journalRecord        // Current changes tracked by the journal
+	dirties         map[common.Address]int // Dirty accounts and the number of changes
+	pendingAccounts map[common.Address]struct{}
+}
+
+type journalRecord struct {
+	change            JournalEntry
+	accountWasPending bool
 }
 
 // newJournal creates a new initialized journal.
@@ -57,7 +65,7 @@ func newJournal() *journal {
 func (j *journal) accountWrites() map[common.Address]overrides.Fields {
 	writes := make(map[common.Address]overrides.Fields)
 	for _, entry := range j.entries {
-		switch change := entry.(type) {
+		switch change := entry.change.(type) {
 		case codeChange:
 			writes[*change.account] |= overrides.TrackCode
 		case balanceChange:
@@ -83,10 +91,38 @@ func (j *journal) sortedDirties() []common.Address {
 
 // append inserts a new modification entry to the end of the change journal.
 func (j *journal) append(entry JournalEntry) {
-	j.entries = append(j.entries, entry)
+	record := journalRecord{change: entry}
 	if addr := entry.Dirtied(); addr != nil {
 		j.dirties[*addr]++
+		_, record.accountWasPending = j.pendingAccounts[*addr]
+		j.markAccountPending(*addr)
 	}
+	j.entries = append(j.entries, record)
+}
+
+func (j *journal) markAccountPending(addr common.Address) {
+	if j.pendingAccounts == nil {
+		j.pendingAccounts = make(map[common.Address]struct{})
+	}
+	j.pendingAccounts[addr] = struct{}{}
+}
+
+// consumePendingAccounts records only addresses written by a successful flush.
+func (j *journal) consumePendingAccounts(flushed []common.Address) {
+	var consumed []common.Address
+	for _, addr := range flushed {
+		if _, pending := j.pendingAccounts[addr]; pending {
+			consumed = append(consumed, addr)
+			delete(j.pendingAccounts, addr)
+		}
+	}
+	if len(consumed) != 0 {
+		j.append(accountFlushChange{accounts: consumed})
+	}
+}
+
+func (j *journal) sortedPendingAccounts() []common.Address {
+	return slices.SortedFunc(maps.Keys(j.pendingAccounts), common.Address.Cmp)
 }
 
 // Revert undoes a batch of journaled modifications along with any Reverted
@@ -94,10 +130,16 @@ func (j *journal) append(entry JournalEntry) {
 func (j *journal) Revert(statedb *StateDB, snapshot int) {
 	for i := len(j.entries) - 1; i >= snapshot; i-- {
 		// Undo the changes made by the operation
-		j.entries[i].Revert(statedb)
+		record := j.entries[i]
+		record.change.Revert(statedb)
 
 		// Drop any dirty tracking induced by the change
-		if addr := j.entries[i].Dirtied(); addr != nil {
+		if addr := record.change.Dirtied(); addr != nil {
+			if record.accountWasPending {
+				j.markAccountPending(*addr)
+			} else {
+				delete(j.pendingAccounts, *addr)
+			}
 			if j.dirties[*addr]--; j.dirties[*addr] == 0 {
 				delete(j.dirties, *addr)
 			}
@@ -132,6 +174,14 @@ type (
 	storageChange struct {
 		account       *common.Address
 		key, prevalue common.Hash
+		wasPending    bool
+	}
+	accountFlushChange struct {
+		accounts []common.Address
+	}
+	storageFlushChange struct {
+		object  *stateObject
+		pending map[common.Hash]struct{}
 	}
 	transientStorageChange struct {
 		account       *common.Address
@@ -176,6 +226,7 @@ var (
 	_ JournalEntry = balanceChange{}
 	_ JournalEntry = nonceChange{}
 	_ JournalEntry = storageChange{}
+	_ JournalEntry = storageFlushChange{}
 	_ JournalEntry = transientStorageChange{}
 	_ JournalEntry = codeChange{}
 	_ JournalEntry = refundChange{}
@@ -259,11 +310,41 @@ func (ch codeChange) Dirtied() *common.Address {
 }
 
 func (ch storageChange) Revert(s *StateDB) {
-	s.getStateObject(*ch.account).setState(ch.key, ch.prevalue)
+	obj := s.getStateObject(*ch.account)
+	obj.setState(ch.key, ch.prevalue)
+	if ch.wasPending {
+		obj.markStoragePending(ch.key)
+	} else {
+		delete(obj.pendingStorage, ch.key)
+	}
 }
 
 func (ch storageChange) Dirtied() *common.Address {
 	return ch.account
+}
+
+func (ch accountFlushChange) Revert(s *StateDB) {
+	for _, addr := range ch.accounts {
+		s.journal.markAccountPending(addr)
+	}
+}
+
+func (ch accountFlushChange) Dirtied() *common.Address { return nil }
+
+func (ch storageFlushChange) Revert(s *StateDB) {
+	obj := ch.object
+	if s.stateObjects[obj.address] != obj {
+		return
+	}
+	if obj.pendingStorage == nil {
+		obj.pendingStorage = ch.pending
+		return
+	}
+	maps.Copy(obj.pendingStorage, ch.pending)
+}
+
+func (ch storageFlushChange) Dirtied() *common.Address {
+	return nil
 }
 
 func (ch transientStorageChange) Revert(s *StateDB) {

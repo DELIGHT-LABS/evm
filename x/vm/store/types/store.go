@@ -42,3 +42,20 @@ type SnapshotMultiStore interface {
 	Snapshotter
 	storetypes.CacheMultiStore
 }
+
+// JournalOverlay couples a store decorator's logical state (such as simulation
+// override invalidations) to a journaled KV store's snapshot, rollback, write,
+// and child-branch lifecycle.
+type JournalOverlay interface {
+	Snapshotter
+	OnSet(key, value []byte)
+	OnDelete(key []byte)
+	Write()
+	WrapChild(child storetypes.CacheKVStore) storetypes.CacheWrap
+}
+
+// JournalAware is optionally implemented by a KVStore decorator that needs to
+// track writes and rollbacks inside a journalStore wrapping it.
+type JournalAware interface {
+	WrapJournal(store storetypes.KVStore) JournalOverlay
+}

@@ -126,3 +126,26 @@ func TestPrepareCallEVMTracingUsesActiveContextManagerOverInactiveStateDBManager
 	require.True(t, ok)
 	require.Same(t, activeManager, stateDBManager)
 }
+
+func TestHasActiveTracingCallChecksContextAndStateDB(t *testing.T) {
+	baseCtx := sdk.Context{}.WithContext(context.Background()).WithEventManager(sdk.NewEventManager())
+	idleStateDB := statedb.New(baseCtx, nil, statedb.NewEmptyTxConfig())
+
+	require.False(t, hasActiveTracingCall(baseCtx, nil))
+	require.False(t, hasActiveTracingCall(baseCtx, idleStateDB))
+
+	ctxManager := vmtracer.New(nil)
+	ctxWithManager := vmtracer.WithManager(baseCtx, ctxManager)
+	require.False(t, hasActiveTracingCall(ctxWithManager, idleStateDB))
+
+	ctxManager.Hooks().OnEnter(0, 0, common.Address{}, common.Address{}, nil, 0, nil)
+	require.True(t, hasActiveTracingCall(ctxWithManager, idleStateDB))
+	ctxManager.Hooks().OnExit(0, nil, 0, nil, false)
+	require.False(t, hasActiveTracingCall(ctxWithManager, idleStateDB))
+
+	stateDBManager := vmtracer.New(nil)
+	stateDBManager.Hooks().OnEnter(0, 0, common.Address{}, common.Address{}, nil, 0, nil)
+	defer stateDBManager.Hooks().OnExit(0, nil, 0, nil, false)
+	activeStateDB := statedb.New(vmtracer.WithManager(baseCtx, stateDBManager), nil, statedb.NewEmptyTxConfig())
+	require.True(t, hasActiveTracingCall(baseCtx, activeStateDB))
+}

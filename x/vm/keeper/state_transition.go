@@ -592,7 +592,9 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	}
 
 	isAmsterdam := ethCfg.IsAmsterdam(evm.Context.BlockNumber, evm.Context.Time)
-	if isAmsterdam {
+	if isAmsterdam && !callFromPrecompile && !hasActiveTracingCall(ctx, stateDB) {
+		// A shared StateDB keeps pending destructions until the outer
+		// transaction ends. Only that boundary emits the remaining burn logs.
 		stateDB.EmitLogsForBurnAccounts()
 	}
 	// calculate a minimum amount of gas to be charged to sender if GasLimit
@@ -710,6 +712,18 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 		}
 	}
 	return result, nil
+}
+
+func hasActiveTracingCall(ctx sdk.Context, stateDB *statedb.StateDB) bool {
+	if manager, ok := vmtracer.FromContext(ctx); ok && manager.HasActiveCall() {
+		return true
+	}
+	if stateDB != nil {
+		if manager, ok := vmtracer.FromContext(stateDB.GetContext()); ok && manager.HasActiveCall() {
+			return true
+		}
+	}
+	return false
 }
 
 // SetConsensusParamsInCtx will return the original context if consensus params already exist in it, otherwise, it will

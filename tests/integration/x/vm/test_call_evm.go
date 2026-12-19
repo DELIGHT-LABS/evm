@@ -2,14 +2,19 @@ package vm
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/cosmos/evm/contracts"
+	"github.com/cosmos/evm/server/config"
 	testconstants "github.com/cosmos/evm/testutil/constants"
 	utiltx "github.com/cosmos/evm/testutil/tx"
 	"github.com/cosmos/evm/x/erc20/types"
 	"github.com/cosmos/evm/x/vm/statedb"
+	vmtracer "github.com/cosmos/evm/x/vm/tracer"
+	vmglobaltracer "github.com/cosmos/evm/x/vm/tracer/global"
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
@@ -272,4 +277,62 @@ func (s *KeeperTestSuite) TestCallEVMWithDataGasBoundedByTxGasMeter() {
 	// The tx gas meter is never exceeded, i.e. the EVM was not able to
 	// perform more gas than the tx paid for.
 	s.Require().False(gasMeter.IsPastLimit())
+}
+
+func (s *KeeperTestSuite) TestCallEVMWithDataUsesEffectiveTraceGasLimit() {
+	const spent = uint64(10_000)
+	for _, tc := range []struct {
+		name      string
+		parentGas uint64
+		cap       *big.Int
+		wantGas   uint64
+	}{
+		{name: "default cap", parentGas: config.DefaultGasCap + 2*spent, wantGas: config.DefaultGasCap},
+		{name: "explicit cap", parentGas: 100_000, cap: big.NewInt(80_000), wantGas: 80_000},
+		{name: "parent gas remaining", parentGas: 70_000, cap: big.NewInt(80_000), wantGas: 60_000},
+	} {
+		s.Run(tc.name, func() {
+			// Setup: Give a standalone native call a partially used SDK gas meter.
+			s.SetupTest()
+			k := s.Network.App.GetEVMKeeper()
+			ctx := s.Network.GetContext().
+				WithGasMeter(storetypes.NewGasMeter(tc.parentGas)).
+				WithKVGasConfig(storetypes.GasConfig{}).
+				WithTransientKVGasConfig(storetypes.GasConfig{})
+			ctx.GasMeter().ConsumeGas(spent, "prior SDK work")
+			sender := s.Keyring.GetAddr(0)
+			target := s.Keyring.GetAddr(1)
+			db := statedb.New(ctx, k, statedb.NewEmptyTxConfig())
+			var gasLimits []uint64
+			var collector vmglobaltracer.Collector
+			k.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+				gasLimits = append(gasLimits, execution.Message.GasLimit)
+				ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+				collector = tracer.(vmglobaltracer.Collector)
+				return ctx, tracer
+			})
+
+			// Cleanup: Remove the test factory after this case.
+			s.T().Cleanup(func() { k.SetGlobalTracerFactories() })
+
+			// Test: Execute an internal call to an account with no code.
+			response, err := k.CallEVMWithData(ctx, db, sender, &target, nil, false, false, tc.cap)
+
+			// Assert: The factory gets the effective limit and the SDK pays only actual gas.
+			s.Require().NoError(err)
+			s.Require().NotNil(response)
+			s.Require().False(response.Failed())
+			s.Require().Equal([]uint64{tc.wantGas}, gasLimits)
+			s.Require().Equal(params.TxGas, response.GasUsed)
+			s.Require().Equal(spent+response.GasUsed, ctx.GasMeter().GasConsumed())
+			s.Require().NotNil(collector)
+			s.Require().NoError(collector.Error())
+			trace := collector.Observations()
+			s.Require().Len(trace, 2)
+			s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
+			s.Require().Equal(tc.wantGas-params.TxGas, trace[0].Gas)
+			s.Require().Equal(vmtracer.CallExit, trace[1].Kind)
+			s.Require().True(trace[1].Status.Success)
+		})
+	}
 }

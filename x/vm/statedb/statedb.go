@@ -21,7 +21,6 @@ import (
 	"github.com/cosmos/evm/x/vm/store/overrides"
 	"github.com/cosmos/evm/x/vm/store/snapshotmulti"
 	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
-	"github.com/cosmos/evm/x/vm/types"
 
 	errorsmod "cosmossdk.io/errors"
 
@@ -54,7 +53,10 @@ type StateDB struct {
 	writeCache func()
 	// snapshotter is used for snapshot creation and revert
 	// this snapshot is used for precompile call
-	snapshotter vmstoretypes.Snapshotter
+	snapshotter          vmstoretypes.Snapshotter
+	flushingStorage      bool
+	observesNativeWrites bool
+	nativeWrites         bool
 
 	// Transient storage
 	transientStorage transientStorage
@@ -80,7 +82,8 @@ type StateDB struct {
 
 	// The precompile call limit shared with the top-level StateDB and every
 	// StateDB nested in its precompile calls
-	precompileScope precompileCallScope
+	precompileScope  *precompileCallScope
+	nestedPrecompile bool
 
 	// processedEventsCount tracks how many events have been
 	// processed by BalanceHandler. Events are processed sequentially starting
@@ -94,18 +97,6 @@ type StateDB struct {
 	// it (e.g. SELFDESTRUCT), so this is the value to burn from the total
 	// supply on the final Commit.
 	destroyedBalance *big.Int
-}
-
-// precompileCallScopeKey is the sdk.Context value key of the
-// precompileCallScope of the StateDB that owns the context.
-type precompileCallScopeKey struct{}
-
-// precompileCallScope tracks the precompile calls of a top-level StateDB
-// and every StateDB nested in its precompile calls.
-type precompileCallScope struct {
-	// calls is the number of precompile calls, shared by the top-level
-	// StateDB and every StateDB nested in it.
-	calls *uint64
 }
 
 // supplyKeeper is implemented by keepers that hold the EVM coin in x/bank. It
@@ -220,9 +211,11 @@ func New(ctx sdk.Context, keeper Keeper, txConfig TxConfig) *StateDB {
 	// precompile call) shares its precompile call counter, so the limit
 	// applies to a top-level StateDB and every StateDB nested in its precompile
 	// calls. A context that carries no scope starts a new top-level counter.
-	scope := precompileCallScope{calls: new(uint64)}
+	scope := new(precompileCallScope)
+	nested := false
 	if ctx.Context() != nil {
-		if parent, ok := ctx.Value(precompileCallScopeKey{}).(precompileCallScope); ok {
+		if parent, ok := ctx.Value(precompileCallScopeKey{}).(*precompileCallScope); ok {
+			nested = true
 			scope = parent
 		}
 		ctx = ctx.WithValue(precompileCallScopeKey{}, scope)
@@ -230,6 +223,7 @@ func New(ctx sdk.Context, keeper Keeper, txConfig TxConfig) *StateDB {
 
 	return &StateDB{
 		precompileScope:      scope,
+		nestedPrecompile:     nested,
 		keeper:               keeper,
 		ctx:                  ctx,
 		stateObjects:         make(map[common.Address]*stateObject),
@@ -310,7 +304,7 @@ func (s *StateDB) cache() error {
 	if s.ctx.MultiStore() == nil {
 		return errors.New("ctx has no multi store")
 	}
-	s.cacheCtx, _ = s.ctx.CacheContext()
+	s.cacheCtx, _ = BranchContext(s.ctx)
 
 	// Get KVStores for modules wired to app
 	cms := s.cacheCtx.MultiStore()
@@ -319,6 +313,7 @@ func (s *StateDB) cache() error {
 	// Create and set snapshot store to stateDB
 	snapshotStore := snapshotmulti.NewStore(cms, storeKeys)
 	s.snapshotter = snapshotStore
+	s.initPrecompileBudget()
 	s.cacheCtx = withCacheStore(s.cacheCtx, snapshotStore)
 	s.writeCache = func() {
 		eventsToEmit := s.cacheCtx.EventManager().Events()
@@ -541,13 +536,8 @@ func (s *StateDB) AddPrecompileFn(snapshot int) error {
 	// Capture events before the precompile call
 	prevEvents := s.cacheCtx.EventManager().Events()
 
-	// Reject before mutating the counter so that rejected calls cannot
-	// advance (and eventually wrap) it back into the accepted range.
-	if s.precompileScope.calls == nil {
-		s.precompileScope.calls = new(uint64)
-	}
-	if *s.precompileScope.calls >= types.MaxPrecompileCalls {
-		return fmt.Errorf("max calls to precompiles (%d) reached", types.MaxPrecompileCalls)
+	if err := s.chargePrecompileCall(); err != nil {
+		return err
 	}
 
 	s.journal.append(precompileCallChange{
@@ -555,7 +545,6 @@ func (s *StateDB) AddPrecompileFn(snapshot int) error {
 		prevEvents:              prevEvents,
 		prevProcessedEventCount: s.processedEventsCount,
 	})
-	*s.precompileScope.calls++
 	return nil
 }
 
@@ -810,7 +799,7 @@ func (s *StateDB) Commit() error {
 	if s.writeCache != nil {
 		// fold the remaining dirty set into the precompile cache so the
 		// state changes are atomic.
-		if err := s.commitWithCtx(s.cacheCtx); err != nil {
+		if err := s.commitWithCtx(s.cacheCtx, false, false); err != nil {
 			return err
 		}
 		if err := s.burnDestroyedBalance(s.cacheCtx); err != nil {
@@ -820,9 +809,9 @@ func (s *StateDB) Commit() error {
 		return nil
 	}
 
-	// stage writes here so a late failure leaves s.ctx untouched.
-	cacheCtx, writeCache := s.ctx.CacheContext()
-	if err := s.commitWithCtx(cacheCtx); err != nil {
+	// A private branch keeps the commit atomic and preserves any parent snapshots.
+	cacheCtx, writeCache := BranchContext(s.ctx)
+	if err := s.commitWithCtx(cacheCtx, false, false); err != nil {
 		return err
 	}
 	if err := s.burnDestroyedBalance(cacheCtx); err != nil {
@@ -836,7 +825,10 @@ func (s *StateDB) Commit() error {
 // This function is used before any precompile call to make sure the cacheCtx
 // is updated with the latest changes within the tx (StateDB's journal entries).
 func (s *StateDB) FlushToCacheCtx() error {
-	if err := s.commitWithCtx(s.cacheCtx); err != nil {
+	incremental := s.observeNativeStorageWrites()
+	s.flushingStorage = true
+	defer func() { s.flushingStorage = false }()
+	if err := s.commitWithCtx(s.cacheCtx, incremental, incremental && s.canFlushPendingAccounts()); err != nil {
 		return err
 	}
 
@@ -849,10 +841,17 @@ func (s *StateDB) FlushToCacheCtx() error {
 
 // commitWithCtx writes the dirty states to keeper
 // using the provided context
-func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
+func (s *StateDB) commitWithCtx(ctx sdk.Context, incrementalStorage, incrementalAccounts bool) error {
+	var flushed []*stateObject
 	sk, measureSupply := s.keeper.(supplyKeeper)
 	destroyed := new(big.Int)
-	for _, addr := range s.journal.sortedDirties() {
+	var accounts []common.Address
+	if incrementalAccounts {
+		accounts = s.journal.sortedPendingAccounts()
+	} else {
+		accounts = s.journal.sortedDirties()
+	}
+	for _, addr := range accounts {
 		obj := s.stateObjects[addr]
 		var balanceBefore *uint256.Int
 		if measureSupply {
@@ -885,7 +884,16 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 				return errorsmod.Wrap(err, "failed to set account")
 			}
 
-			for _, key := range obj.dirtyStorage.SortedKeys() {
+			var keys []common.Hash
+			if incrementalStorage {
+				keys = obj.sortedPendingStorageKeys()
+				if len(keys) != 0 {
+					flushed = append(flushed, obj)
+				}
+			} else {
+				keys = obj.dirtyStorage.SortedKeys()
+			}
+			for _, key := range keys {
 				valueBytes := obj.dirtyStorage[key].Bytes()
 				if len(valueBytes) == 0 {
 					s.keeper.DeleteState(ctx, obj.Address(), key)
@@ -911,6 +919,12 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 			destroyed.Add(destroyed, s.destroyedBalance)
 		}
 		s.destroyedBalance = destroyed
+	}
+	for _, obj := range flushed {
+		obj.consumePendingStorage()
+	}
+	if incrementalAccounts {
+		s.journal.consumePendingAccounts(accounts)
 	}
 	return nil
 }
