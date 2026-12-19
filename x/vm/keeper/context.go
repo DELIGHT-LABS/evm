@@ -32,7 +32,7 @@ func WithEVMViewState(ctx sdk.Context, live *statedb.StateDB) sdk.Context {
 }
 
 // EVMViewStateFromContext returns the live state bound by [WithEVMViewState],
-// or nil if unset. Callers may inspect surviving logs via Logs.
+// or nil if unset. Callers may inspect surviving logs via Logs or LogsByAddress.
 // The returned state is read-only. Callers must not mutate it or retain it
 // beyond the enclosing synchronous callback.
 //
