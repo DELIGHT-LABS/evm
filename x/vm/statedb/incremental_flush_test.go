@@ -319,7 +319,10 @@ func (k *multiStoreFlushTestKeeper) KVStoreKeys() map[string]storetypes.StoreKey
 }
 
 func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
-	require.NoError(t, types.NewEVMConfigurator().WithEVMCoinInfo(types.EvmCoinInfo{
+	ec := types.NewEVMConfigurator()
+	ec.ResetTestConfig()
+	t.Cleanup(ec.ResetTestConfig)
+	require.NoError(t, ec.WithEVMCoinInfo(types.EvmCoinInfo{
 		Denom:         "aevm",
 		ExtendedDenom: "aevm",
 		DisplayDenom:  "evm",
