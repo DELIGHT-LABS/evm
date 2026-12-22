@@ -5,10 +5,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/cosmos/evm/x/vm/store/overrides"
 	"github.com/cosmos/evm/x/vm/store/snapshotmulti"
 	"github.com/cosmos/evm/x/vm/types"
 
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
+	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 )
 
 // Incremental writes require a store that observes native writes, including
@@ -28,55 +31,73 @@ func (s *StateDB) observeNativeStorageWrites() bool {
 	}
 	if !s.observesNativeWrites {
 		observed.SetWriteObserver(func(key []byte) {
-			s.noteNativeWrite(key)
-			s.invalidateFlushedStorage(key)
+			if !s.invalidateFlushedStorage(key) {
+				s.noteNativeWrite(key)
+			}
 		})
 		s.observesNativeWrites = true
 		for _, other := range s.keeper.KVStoreKeys() {
 			if other == key {
 				continue
 			}
-			var kv any
 			if _, object := other.(*storetypes.ObjectStoreKey); object {
-				kv = store.GetObjKVStore(other)
-			} else {
-				kv = store.GetKVStore(other)
+				continue
 			}
-			if observer, ok := kv.(writeObserver); ok {
-				observer.SetWriteObserver(s.noteNativeWrite)
-			} else {
-				s.nativeWrites = true
+			switch other.Name() {
+			case authtypes.StoreKey:
+				if observer, ok := store.GetKVStore(other).(writeObserver); ok {
+					observer.SetWriteObserver(func(k []byte) {
+						if bytes.HasPrefix(k, authtypes.AddressStoreKeyPrefix.Bytes()) {
+							s.noteNativeWrite(k)
+						}
+					})
+				} else {
+					s.nativeWrites = true
+				}
+			case banktypes.StoreKey:
+				if observer, ok := store.GetKVStore(other).(writeObserver); ok {
+					observer.SetWriteObserver(func(k []byte) {
+						if _, ok, err := overrides.BalanceKeyAddress(k); ok || err != nil {
+							s.noteNativeWrite(k)
+						}
+					})
+				} else {
+					s.nativeWrites = true
+				}
 			}
 		}
 	}
 	return true
 }
 
-func (s *StateDB) invalidateFlushedStorage(key []byte) {
-	if s.flushingStorage {
-		return
-	}
+func (s *StateDB) invalidateFlushedStorage(key []byte) bool {
 	key, ok := bytes.CutPrefix(key, types.KeyPrefixStorage)
 	if !ok || len(key) != common.AddressLength+common.HashLength {
-		return
+		return false
 	}
-	obj := s.stateObjects[common.Address(key[:common.AddressLength])]
+	if s.flushingStorage {
+		return true
+	}
+	addr := common.Address(key[:common.AddressLength])
+	obj := s.stateObjects[addr]
 	if obj == nil {
-		return
+		return true
 	}
 	slot := common.Hash(key[common.AddressLength:])
 	if _, dirty := obj.dirtyStorage[slot]; dirty {
 		obj.markStoragePending(slot)
+		s.journal.markAccountPending(addr)
 	}
+	return true
 }
 
 type writeObserver interface {
 	SetWriteObserver(func([]byte))
 }
 
-// A native write can change account synchronization inputs such as bank
-// balances or vesting state. Keep the account fallback for this StateDB,
-// including after reverts, so it doesn't depend on interpreting module keys.
+// An account-affecting native write (non-storage EVM keys, auth account keys,
+// or EVM bank balance keys) can change account synchronization inputs. Keep the
+// account fallback for this StateDB, including after reverts.
 func (s *StateDB) noteNativeWrite(_ []byte) {
 	if !s.flushingStorage {
 		s.nativeWrites = true

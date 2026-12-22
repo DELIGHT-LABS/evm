@@ -13,9 +13,13 @@ import (
 	"github.com/cosmos/evm/x/vm/tracer/global"
 	"github.com/cosmos/evm/x/vm/types"
 
+	"cosmossdk.io/collections"
+
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
+	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 )
 
 type flushWrites struct {
@@ -303,4 +307,156 @@ func TestIncrementalFlushRetainsSelfDestructProcessing(t *testing.T) {
 	require.NoError(t, flushAtPrecompileBoundary(db))
 	require.Zero(t, keeper.writes.deleteAccount)
 	require.Zero(t, keeper.writes.setAccount)
+}
+
+type multiStoreFlushTestKeeper struct {
+	*flushTestKeeper
+	keys map[string]storetypes.StoreKey
+}
+
+func (k *multiStoreFlushTestKeeper) KVStoreKeys() map[string]storetypes.StoreKey {
+	return k.keys
+}
+
+func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
+	require.NoError(t, types.NewEVMConfigurator().WithEVMCoinInfo(types.EvmCoinInfo{
+		Denom:         "aevm",
+		ExtendedDenom: "aevm",
+		DisplayDenom:  "evm",
+		Decimals:      18,
+	}).Configure())
+	addr, other := common.Address{1}, common.Address{2}
+	slot := common.Hash{1}
+	evmValue, nativeValue := common.Hash{11}, common.Hash{22}
+
+	encodeBalanceKey := func(t *testing.T, a common.Address, denom string) []byte {
+		t.Helper()
+		codec := collections.PairKeyCodec(sdk.AccAddressKey, collections.StringKey)
+		pair := collections.Join(sdk.AccAddress(a.Bytes()), denom)
+		buf := make([]byte, codec.Size(pair))
+		_, err := codec.Encode(buf, pair)
+		require.NoError(t, err)
+		return append(append([]byte(nil), banktypes.BalancesPrefix.Bytes()...), buf...)
+	}
+
+	type testCase struct {
+		name           string
+		write          func(t *testing.T, cache sdk.Context, evmKey, authKey, bankKey, pclKey *storetypes.KVStoreKey)
+		wantSetAccount int
+		wantSetState   int
+	}
+
+	cases := []testCase{
+		{
+			name: "unrelated module store write (pcl) keeps incremental accounts",
+			write: func(_ *testing.T, cache sdk.Context, _, _, _, pclKey *storetypes.KVStoreKey) {
+				cache.KVStore(pclKey).Set([]byte("session-1"), []byte("data"))
+			},
+			wantSetAccount: 0,
+			wantSetState:   0,
+		},
+		{
+			name: "evm storage write invalidates slot without rewriting other accounts",
+			write: func(_ *testing.T, cache sdk.Context, evmKey, _, _, _ *storetypes.KVStoreKey) {
+				cache.KVStore(evmKey).Set(flushStorageKey(addr, slot), nativeValue[:])
+			},
+			wantSetAccount: 1,
+			wantSetState:   1,
+		},
+		{
+			name: "evm code hash write triggers account fallback",
+			write: func(_ *testing.T, cache sdk.Context, evmKey, _, _, _ *storetypes.KVStoreKey) {
+				key := append(append([]byte(nil), types.KeyPrefixCodeHash...), addr.Bytes()...)
+				cache.KVStore(evmKey).Set(key, nativeValue[:])
+			},
+			wantSetAccount: 2,
+		},
+		{
+			name: "auth account write triggers account fallback",
+			write: func(_ *testing.T, cache sdk.Context, _, authKey, _, _ *storetypes.KVStoreKey) {
+				key := append(append([]byte(nil), authtypes.AddressStoreKeyPrefix.Bytes()...), addr.Bytes()...)
+				cache.KVStore(authKey).Set(key, []byte("acc"))
+			},
+			wantSetAccount: 2,
+		},
+		{
+			name: "auth non-account key keeps incremental accounts",
+			write: func(_ *testing.T, cache sdk.Context, _, authKey, _, _ *storetypes.KVStoreKey) {
+				cache.KVStore(authKey).Set(authtypes.ParamsKey, []byte{1})
+			},
+			wantSetAccount: 0,
+		},
+		{
+			name: "bank evm denom balance write triggers account fallback",
+			write: func(t *testing.T, cache sdk.Context, _, _, bankKey, _ *storetypes.KVStoreKey) {
+				t.Helper()
+				key := encodeBalanceKey(t, addr, types.GetEVMCoinExtendedDenom())
+				cache.KVStore(bankKey).Set(key, []byte{1})
+			},
+			wantSetAccount: 2,
+		},
+		{
+			name: "bank non-evm denom balance write keeps incremental accounts",
+			write: func(t *testing.T, cache sdk.Context, _, _, bankKey, _ *storetypes.KVStoreKey) {
+				t.Helper()
+				key := encodeBalanceKey(t, addr, "uother")
+				cache.KVStore(bankKey).Set(key, []byte{1})
+			},
+			wantSetAccount: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evmKey := storetypes.NewKVStoreKey(types.StoreKey)
+			authKey := storetypes.NewKVStoreKey(authtypes.StoreKey)
+			bankKey := storetypes.NewKVStoreKey(banktypes.StoreKey)
+			pclKey := storetypes.NewKVStoreKey("pcl")
+
+			keys := map[string]*storetypes.KVStoreKey{
+				types.StoreKey:     evmKey,
+				authtypes.StoreKey: authKey,
+				banktypes.StoreKey: bankKey,
+				"pcl":              pclKey,
+			}
+			transKeys := map[string]*storetypes.TransientStoreKey{
+				"evm_t": storetypes.NewTransientStoreKey("evm_t"),
+			}
+			ctx := testutil.DefaultContextWithKeys(keys, transKeys, nil)
+			manager := vmtracer.New(nil)
+			manager.InstallGlobal(commitBudgetJournal{Journal: global.NewCollector()})
+			ctx = vmtracer.WithManager(ctx, manager)
+
+			storeKeys := make(map[string]storetypes.StoreKey, len(keys))
+			for name, k := range keys {
+				storeKeys[name] = k
+			}
+			keeper := &multiStoreFlushTestKeeper{
+				flushTestKeeper: &flushTestKeeper{atomicTestKeeper: &atomicTestKeeper{key: evmKey}},
+				keys:            storeKeys,
+			}
+			for _, account := range []common.Address{addr, other} {
+				require.NoError(t, keeper.SetAccount(ctx, account, statedb.Account{Balance: uint256.NewInt(1)}))
+			}
+
+			db := statedb.New(ctx, keeper, emptyTxConfig)
+			cache, err := db.GetCacheContext()
+			require.NoError(t, err)
+			db.SetState(addr, slot, evmValue)
+			db.SetState(other, slot, evmValue)
+			require.NoError(t, flushAtPrecompileBoundary(db))
+
+			// Baseline: flushing with no changes does 0 account writes.
+			keeper.writes = flushWrites{}
+			require.NoError(t, flushAtPrecompileBoundary(db))
+			require.Zero(t, keeper.writes.setAccount)
+
+			tc.write(t, cache, evmKey, authKey, bankKey, pclKey)
+
+			keeper.writes = flushWrites{}
+			require.NoError(t, flushAtPrecompileBoundary(db))
+			require.Equal(t, tc.wantSetAccount, keeper.writes.setAccount)
+			require.Equal(t, tc.wantSetState, keeper.writes.setState)
+		})
+	}
 }
