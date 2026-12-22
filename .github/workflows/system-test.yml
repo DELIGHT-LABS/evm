@@ -41,6 +41,9 @@ jobs:
             go.mod
             go.sum
             *.toml
+      - name: Checkout system-test contracts dependency
+        run: git submodule update --init -- tests/systemtests/Counter/lib/forge-std
+        if: env.GIT_DIFF
       - name: run system tests
         run: |
           make test-system
