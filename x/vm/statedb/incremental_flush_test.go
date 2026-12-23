@@ -1,10 +1,12 @@
 package statedb_test
 
 import (
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -318,7 +320,8 @@ func (k *multiStoreFlushTestKeeper) KVStoreKeys() map[string]storetypes.StoreKey
 	return k.keys
 }
 
-func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
+func configureTestEVMCoinInfo(t *testing.T) {
+	t.Helper()
 	ec := types.NewEVMConfigurator()
 	ec.ResetTestConfig()
 	t.Cleanup(ec.ResetTestConfig)
@@ -328,19 +331,23 @@ func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
 		DisplayDenom:  "evm",
 		Decimals:      18,
 	}).Configure())
+}
+
+func encodeBalanceKey(t *testing.T, a common.Address, denom string) []byte {
+	t.Helper()
+	codec := collections.PairKeyCodec(sdk.AccAddressKey, collections.StringKey)
+	pair := collections.Join(sdk.AccAddress(a.Bytes()), denom)
+	buf := make([]byte, codec.Size(pair))
+	_, err := codec.Encode(buf, pair)
+	require.NoError(t, err)
+	return append(append([]byte(nil), banktypes.BalancesPrefix.Bytes()...), buf...)
+}
+
+func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
+	configureTestEVMCoinInfo(t)
 	addr, other := common.Address{1}, common.Address{2}
 	slot := common.Hash{1}
 	evmValue, nativeValue := common.Hash{11}, common.Hash{22}
-
-	encodeBalanceKey := func(t *testing.T, a common.Address, denom string) []byte {
-		t.Helper()
-		codec := collections.PairKeyCodec(sdk.AccAddressKey, collections.StringKey)
-		pair := collections.Join(sdk.AccAddress(a.Bytes()), denom)
-		buf := make([]byte, codec.Size(pair))
-		_, err := codec.Encode(buf, pair)
-		require.NoError(t, err)
-		return append(append([]byte(nil), banktypes.BalancesPrefix.Bytes()...), buf...)
-	}
 
 	type testCase struct {
 		name           string
@@ -367,18 +374,60 @@ func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
 			wantSetState:   1,
 		},
 		{
-			name: "evm code hash write triggers account fallback",
+			name: "evm code hash write invalidates only affected account",
 			write: func(_ *testing.T, cache sdk.Context, evmKey, _, _, _ *storetypes.KVStoreKey) {
 				key := append(append([]byte(nil), types.KeyPrefixCodeHash...), addr.Bytes()...)
 				cache.KVStore(evmKey).Set(key, nativeValue[:])
 			},
-			wantSetAccount: 2,
+			wantSetAccount: 1,
 		},
 		{
-			name: "auth account write triggers account fallback",
+			name: "evm code hash delete invalidates only affected account",
+			write: func(_ *testing.T, cache sdk.Context, evmKey, _, _, _ *storetypes.KVStoreKey) {
+				key := append(append([]byte(nil), types.KeyPrefixCodeHash...), addr.Bytes()...)
+				cache.KVStore(evmKey).Delete(key)
+			},
+			wantSetAccount: 1,
+		},
+		{
+			name: "evm empty code hash set keeps incremental accounts",
+			write: func(_ *testing.T, cache sdk.Context, evmKey, _, _, _ *storetypes.KVStoreKey) {
+				key := append(append([]byte(nil), types.KeyPrefixCode...), types.EmptyCodeHash...)
+				cache.KVStore(evmKey).Set(key, []byte{1})
+			},
+			wantSetAccount: 0,
+		},
+		{
+			name: "evm empty code hash delete keeps incremental accounts",
+			write: func(_ *testing.T, cache sdk.Context, evmKey, _, _, _ *storetypes.KVStoreKey) {
+				key := append(append([]byte(nil), types.KeyPrefixCode...), types.EmptyCodeHash...)
+				cache.KVStore(evmKey).Delete(key)
+			},
+			wantSetAccount: 0,
+		},
+		{
+			name: "auth account write invalidates only affected account",
 			write: func(_ *testing.T, cache sdk.Context, _, authKey, _, _ *storetypes.KVStoreKey) {
 				key := append(append([]byte(nil), authtypes.AddressStoreKeyPrefix.Bytes()...), addr.Bytes()...)
 				cache.KVStore(authKey).Set(key, []byte("acc"))
+			},
+			wantSetAccount: 1,
+		},
+		{
+			name: "auth 32-byte derived address write keeps incremental accounts",
+			write: func(_ *testing.T, cache sdk.Context, _, authKey, _, _ *storetypes.KVStoreKey) {
+				derived := make([]byte, 32)
+				derived[0] = 0xab
+				derived[31] = 0xcd
+				key := append(append([]byte(nil), authtypes.AddressStoreKeyPrefix.Bytes()...), derived...)
+				cache.KVStore(authKey).Set(key, []byte("acc"))
+			},
+			wantSetAccount: 0,
+		},
+		{
+			name: "auth empty account key triggers account fallback",
+			write: func(_ *testing.T, cache sdk.Context, _, authKey, _, _ *storetypes.KVStoreKey) {
+				cache.KVStore(authKey).Set(authtypes.AddressStoreKeyPrefix.Bytes(), []byte("acc"))
 			},
 			wantSetAccount: 2,
 		},
@@ -390,10 +439,26 @@ func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
 			wantSetAccount: 0,
 		},
 		{
-			name: "bank evm denom balance write triggers account fallback",
+			name: "bank evm denom balance write invalidates only affected account",
 			write: func(t *testing.T, cache sdk.Context, _, _, bankKey, _ *storetypes.KVStoreKey) {
 				t.Helper()
 				key := encodeBalanceKey(t, addr, types.GetEVMCoinExtendedDenom())
+				cache.KVStore(bankKey).Set(key, []byte{1})
+			},
+			wantSetAccount: 1,
+		},
+		{
+			name: "bank evm denom balance delete invalidates only affected account",
+			write: func(t *testing.T, cache sdk.Context, _, _, bankKey, _ *storetypes.KVStoreKey) {
+				t.Helper()
+				cache.KVStore(bankKey).Delete(encodeBalanceKey(t, addr, types.GetEVMCoinExtendedDenom()))
+			},
+			wantSetAccount: 1,
+		},
+		{
+			name: "malformed bank balance key triggers account fallback",
+			write: func(_ *testing.T, cache sdk.Context, _, _, bankKey, _ *storetypes.KVStoreKey) {
+				key := append(append([]byte(nil), banktypes.BalancesPrefix.Bytes()...), 0xff)
 				cache.KVStore(bankKey).Set(key, []byte{1})
 			},
 			wantSetAccount: 2,
@@ -462,4 +527,419 @@ func TestIncrementalFlushNativeFallbackScope(t *testing.T) {
 			require.Equal(t, tc.wantSetState, keeper.writes.setState)
 		})
 	}
+}
+
+type codeAwareFlushTestKeeper struct {
+	*multiStoreFlushTestKeeper
+	codeHashes  map[common.Address][]byte
+	setAccounts []common.Address
+}
+
+func (k *codeAwareFlushTestKeeper) GetAccount(ctx sdk.Context, addr common.Address) *statedb.Account {
+	acc := k.multiStoreFlushTestKeeper.GetAccount(ctx, addr)
+	if acc == nil {
+		return nil
+	}
+	if hash, ok := k.codeHashes[addr]; ok {
+		acc.CodeHash = append([]byte(nil), hash...)
+	}
+	return acc
+}
+
+func (k *codeAwareFlushTestKeeper) SetAccount(ctx sdk.Context, addr common.Address, account statedb.Account) error {
+	k.setAccounts = append(k.setAccounts, addr)
+	if len(account.CodeHash) > 0 {
+		k.codeHashes[addr] = append([]byte(nil), account.CodeHash...)
+	}
+	return k.multiStoreFlushTestKeeper.SetAccount(ctx, addr, account)
+}
+
+func (k *codeAwareFlushTestKeeper) GetCodeHash(_ sdk.Context, addr common.Address) common.Hash {
+	return common.BytesToHash(k.codeHashes[addr])
+}
+
+func TestIncrementalFlushCodeInvalidationScope(t *testing.T) {
+	evmKey := storetypes.NewKVStoreKey(types.StoreKey)
+	keys := map[string]*storetypes.KVStoreKey{types.StoreKey: evmKey}
+	transKeys := map[string]*storetypes.TransientStoreKey{"evm_t": storetypes.NewTransientStoreKey("evm_t")}
+	ctx := testutil.DefaultContextWithKeys(keys, transKeys, nil)
+	manager := vmtracer.New(nil)
+	manager.InstallGlobal(commitBudgetJournal{Journal: global.NewCollector()})
+	ctx = vmtracer.WithManager(ctx, manager)
+
+	keeper := &codeAwareFlushTestKeeper{
+		multiStoreFlushTestKeeper: &multiStoreFlushTestKeeper{
+			flushTestKeeper: &flushTestKeeper{atomicTestKeeper: &atomicTestKeeper{key: evmKey}},
+			keys:            map[string]storetypes.StoreKey{types.StoreKey: evmKey},
+		},
+		codeHashes: make(map[common.Address][]byte),
+	}
+
+	dirtyContract, cleanContract, eoa := common.Address{1}, common.Address{2}, common.Address{3}
+	slot, evmValue := common.Hash{1}, common.Hash{11}
+	code := []byte{0x60, 0x00, 0x60, 0x00, 0xfd}
+	codeHash := crypto.Keccak256Hash(code)
+
+	require.NoError(t, keeper.SetAccount(ctx, dirtyContract, statedb.Account{Balance: uint256.NewInt(1)}))
+	require.NoError(t, keeper.SetAccount(ctx, cleanContract, statedb.Account{Balance: uint256.NewInt(1), CodeHash: codeHash.Bytes()}))
+	keeper.SetCode(ctx, codeHash.Bytes(), code)
+	require.NoError(t, keeper.SetAccount(ctx, eoa, statedb.Account{Balance: uint256.NewInt(1)}))
+
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	cache, err := db.GetCacheContext()
+	require.NoError(t, err)
+
+	db.SetCode(dirtyContract, code, tracing.CodeChangeUnspecified)
+	db.SetState(cleanContract, slot, evmValue)
+	db.SetState(eoa, slot, evmValue)
+	require.Equal(t, codeHash, db.GetCodeHash(dirtyContract))
+	require.Equal(t, codeHash, db.GetCodeHash(cleanContract))
+	require.Equal(t, common.BytesToHash(types.EmptyCodeHash), db.GetCodeHash(eoa))
+
+	require.NoError(t, flushAtPrecompileBoundary(db))
+
+	// Baseline: flushing with no changes writes 0 accounts.
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	// EmptyCodeHash writes and deletes must not fan out to EOAs or contracts.
+	emptyCodeKey := append(append([]byte(nil), types.KeyPrefixCode...), types.EmptyCodeHash...)
+	cache.KVStore(evmKey).Set(emptyCodeKey, []byte{1})
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	cache.KVStore(evmKey).Delete(emptyCodeKey)
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	// Matching code hash writes and deletes invalidate only dirtyContract
+	// (not cleanContract with the same code hash, and not eoa).
+	codeKey := append(append([]byte(nil), types.KeyPrefixCode...), codeHash.Bytes()...)
+	cache.KVStore(evmKey).Set(codeKey, []byte{1})
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+	require.Equal(t, []common.Address{dirtyContract}, keeper.setAccounts)
+
+	cache.KVStore(evmKey).Delete(codeKey)
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+	require.Equal(t, []common.Address{dirtyContract}, keeper.setAccounts)
+}
+
+type bundleBudgetJournal struct {
+	vmtracer.Journal
+	index *uint64
+}
+
+func (j bundleBudgetJournal) UserOpPrecompileBudget() func() (uint64, bool, bool) {
+	return func() (uint64, bool, bool) { return *j.index, false, true }
+}
+
+func TestIncrementalFlushEarlyNativeBalanceWriteStaysLinear(t *testing.T) {
+	configureTestEVMCoinInfo(t)
+
+	evmKey := storetypes.NewKVStoreKey(types.StoreKey)
+	authKey := storetypes.NewKVStoreKey(authtypes.StoreKey)
+	bankKey := storetypes.NewKVStoreKey(banktypes.StoreKey)
+	distrKey := storetypes.NewKVStoreKey("distribution")
+
+	keys := map[string]*storetypes.KVStoreKey{
+		types.StoreKey:     evmKey,
+		authtypes.StoreKey: authKey,
+		banktypes.StoreKey: bankKey,
+		"distribution":     distrKey,
+	}
+	transKeys := map[string]*storetypes.TransientStoreKey{
+		"evm_t": storetypes.NewTransientStoreKey("evm_t"),
+	}
+	ctx := testutil.DefaultContextWithKeys(keys, transKeys, nil)
+	var opIndex uint64
+	manager := vmtracer.New(nil)
+	manager.InstallGlobal(bundleBudgetJournal{Journal: global.NewCollector(), index: &opIndex})
+	ctx = vmtracer.WithManager(ctx, manager)
+
+	storeKeys := make(map[string]storetypes.StoreKey, len(keys))
+	for name, k := range keys {
+		storeKeys[name] = k
+	}
+	keeper := &multiStoreFlushTestKeeper{
+		flushTestKeeper: &flushTestKeeper{atomicTestKeeper: &atomicTestKeeper{key: evmKey}},
+		keys:            storeKeys,
+	}
+
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	cache, err := db.GetCacheContext()
+	require.NoError(t, err)
+
+	distAddr := common.BytesToAddress(authtypes.NewModuleAddress("distribution"))
+	const numAccounts = 32
+	for i := 0; i < numAccounts; i++ {
+		opIndex = uint64(i)
+		addr := common.BigToAddress(big.NewInt(int64(i + 1)))
+		db.SetBalance(addr, uint256.NewInt(uint64(i+1)), tracing.BalanceChangeUnspecified)
+		require.NoError(t, flushAtPrecompileBoundary(db))
+		if i == 0 {
+			// Mirror FundCommunityPool's write set: sender balance, distribution
+			// module account balance (20B addr not in dirties), and fee pool key.
+			cache.KVStore(bankKey).Set(encodeBalanceKey(t, addr, types.GetEVMCoinExtendedDenom()), []byte{1})
+			cache.KVStore(bankKey).Set(encodeBalanceKey(t, distAddr, types.GetEVMCoinExtendedDenom()), []byte{1})
+			cache.KVStore(distrKey).Set([]byte{0x00}, []byte{1})
+		}
+	}
+
+	// 32 new accounts + 1 re-sync for account 0 = 33 (linear, not O(N^2)).
+	require.LessOrEqual(t, keeper.writes.setAccount, numAccounts+1)
+	require.Equal(t, numAccounts+1, keeper.writes.setAccount)
+
+	account1 := common.BigToAddress(big.NewInt(2))
+
+	// Case 1: snapshot before native write, WITH flush, then revert.
+	// The native invalidation hint is undone by accountInvalidationChange
+	// alongside RevertMultiStore, so the next flush does 0 account writes.
+	account1BankKey := encodeBalanceKey(t, account1, types.GetEVMCoinExtendedDenom())
+	snap := db.Snapshot()
+	require.NoError(t, db.AddPrecompileFn(db.MultiStoreSnapshot()))
+	keeper.writes = flushWrites{}
+	cache.KVStore(bankKey).Set(account1BankKey, []byte{1})
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+
+	db.RevertToSnapshot(snap)
+	require.Nil(t, cache.KVStore(bankKey).Get(account1BankKey))
+	require.Equal(t, uint256.NewInt(2), keeper.GetAccount(cache, account1).Balance)
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	// Case 2: snapshot before native write, WITHOUT flush, then revert.
+	// accountInvalidationChange removes account1 from pendingAccounts.
+	snapNoFlush := db.Snapshot()
+	require.NoError(t, db.AddPrecompileFn(db.MultiStoreSnapshot()))
+	cache.KVStore(bankKey).Set(account1BankKey, []byte{1})
+	db.RevertToSnapshot(snapNoFlush)
+	require.Nil(t, cache.KVStore(bankKey).Get(account1BankKey))
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	// Case 3: native write before snap2, flush inside snap2, then revert to snap2.
+	// account1 remains pending at snap2, so the next flush re-syncs only account1;
+	// the flush after that is 0.
+	cache.KVStore(bankKey).Set(encodeBalanceKey(t, account1, types.GetEVMCoinExtendedDenom()), []byte{1})
+	snap2 := db.Snapshot()
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+
+	db.RevertToSnapshot(snap2)
+	require.Equal(t, uint256.NewInt(2), keeper.GetAccount(cache, account1).Balance)
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+}
+
+type bankBalanceFlushTestKeeper struct {
+	*multiStoreFlushTestKeeper
+	bankKey     *storetypes.KVStoreKey
+	keyFor      func(common.Address) []byte
+	setAccounts []common.Address
+}
+
+func (k *bankBalanceFlushTestKeeper) readBalance(ctx sdk.Context, addr common.Address) *uint256.Int {
+	bz := ctx.KVStore(k.bankKey).Get(k.keyFor(addr))
+	if bz == nil {
+		return nil
+	}
+	return new(uint256.Int).SetBytes(bz)
+}
+
+func (k *bankBalanceFlushTestKeeper) writeBalance(ctx sdk.Context, addr common.Address, balance *uint256.Int) {
+	ctx.KVStore(k.bankKey).Set(k.keyFor(addr), balance.Bytes())
+}
+
+func (k *bankBalanceFlushTestKeeper) GetAccount(ctx sdk.Context, addr common.Address) *statedb.Account {
+	bal := k.readBalance(ctx, addr)
+	if bal == nil {
+		return nil
+	}
+	return &statedb.Account{Balance: bal}
+}
+
+func (k *bankBalanceFlushTestKeeper) SetAccount(ctx sdk.Context, addr common.Address, account statedb.Account) error {
+	k.writes.setAccount++
+	k.setAccounts = append(k.setAccounts, addr)
+	k.writeBalance(ctx, addr, account.Balance)
+	return nil
+}
+
+func (k *bankBalanceFlushTestKeeper) DeleteAccount(ctx sdk.Context, addr common.Address) error {
+	k.writes.deleteAccount++
+	ctx.KVStore(k.bankKey).Delete(k.keyFor(addr))
+	return nil
+}
+
+func TestIncrementalFlushBankWriteSyncAndRollback(t *testing.T) {
+	configureTestEVMCoinInfo(t)
+
+	evmKey := storetypes.NewKVStoreKey(types.StoreKey)
+	bankKey := storetypes.NewKVStoreKey(banktypes.StoreKey)
+	keys := map[string]*storetypes.KVStoreKey{
+		types.StoreKey:     evmKey,
+		banktypes.StoreKey: bankKey,
+	}
+	transKeys := map[string]*storetypes.TransientStoreKey{
+		"evm_t": storetypes.NewTransientStoreKey("evm_t"),
+	}
+	ctx := testutil.DefaultContextWithKeys(keys, transKeys, nil)
+	manager := vmtracer.New(nil)
+	manager.InstallGlobal(commitBudgetJournal{Journal: global.NewCollector()})
+	ctx = vmtracer.WithManager(ctx, manager)
+
+	denom := types.GetEVMCoinExtendedDenom()
+	keeper := &bankBalanceFlushTestKeeper{
+		multiStoreFlushTestKeeper: &multiStoreFlushTestKeeper{
+			flushTestKeeper: &flushTestKeeper{atomicTestKeeper: &atomicTestKeeper{key: evmKey}},
+			keys: map[string]storetypes.StoreKey{
+				types.StoreKey:     evmKey,
+				banktypes.StoreKey: bankKey,
+			},
+		},
+		bankKey: bankKey,
+		keyFor:  func(a common.Address) []byte { return encodeBalanceKey(t, a, denom) },
+	}
+
+	addr, other := common.Address{1}, common.Address{2}
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	cache, err := db.GetCacheContext()
+	require.NoError(t, err)
+
+	db.SetBalance(addr, uint256.NewInt(10), tracing.BalanceChangeUnspecified)
+	db.SetBalance(other, uint256.NewInt(20), tracing.BalanceChangeUnspecified)
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, uint256.NewInt(10), keeper.readBalance(cache, addr))
+	require.Equal(t, uint256.NewInt(20), keeper.readBalance(cache, other))
+
+	// Mutate bankKey directly for addr; flush re-syncs only addr back to 10.
+	keeper.writeBalance(cache, addr, uint256.NewInt(99))
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+	require.Equal(t, []common.Address{addr}, keeper.setAccounts)
+	require.Equal(t, uint256.NewInt(10), keeper.readBalance(cache, addr))
+	require.Equal(t, uint256.NewInt(20), keeper.readBalance(cache, other))
+
+	// Snapshot, native write without flush, revert -> bankKey restored to 10 and
+	// next flush does 0 account writes.
+	snap := db.Snapshot()
+	require.NoError(t, db.AddPrecompileFn(db.MultiStoreSnapshot()))
+	keeper.writeBalance(cache, addr, uint256.NewInt(77))
+	db.RevertToSnapshot(snap)
+	require.Equal(t, uint256.NewInt(10), keeper.readBalance(cache, addr))
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+
+	// Snapshot, native write with flush (re-syncs addr to 10), revert -> bankKey
+	// stays 10 and next flush does 0 account writes.
+	snap2 := db.Snapshot()
+	require.NoError(t, db.AddPrecompileFn(db.MultiStoreSnapshot()))
+	keeper.writeBalance(cache, addr, uint256.NewInt(55))
+	keeper.writes = flushWrites{}
+	keeper.setAccounts = nil
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Equal(t, 1, keeper.writes.setAccount)
+	require.Equal(t, []common.Address{addr}, keeper.setAccounts)
+	require.Equal(t, uint256.NewInt(10), keeper.readBalance(cache, addr))
+
+	db.RevertToSnapshot(snap2)
+	require.Equal(t, uint256.NewInt(10), keeper.readBalance(cache, addr))
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+}
+
+func TestIncrementalFlushRevertedPreexistingAccountIgnoresNativeWrite(t *testing.T) {
+	configureTestEVMCoinInfo(t)
+
+	evmKey := storetypes.NewKVStoreKey(types.StoreKey)
+	bankKey := storetypes.NewKVStoreKey(banktypes.StoreKey)
+	keys := map[string]*storetypes.KVStoreKey{
+		types.StoreKey:     evmKey,
+		banktypes.StoreKey: bankKey,
+	}
+	transKeys := map[string]*storetypes.TransientStoreKey{
+		"evm_t": storetypes.NewTransientStoreKey("evm_t"),
+	}
+	ctx := testutil.DefaultContextWithKeys(keys, transKeys, nil)
+	manager := vmtracer.New(nil)
+	manager.InstallGlobal(commitBudgetJournal{Journal: global.NewCollector()})
+	ctx = vmtracer.WithManager(ctx, manager)
+
+	denom := types.GetEVMCoinExtendedDenom()
+	keeper := &bankBalanceFlushTestKeeper{
+		multiStoreFlushTestKeeper: &multiStoreFlushTestKeeper{
+			flushTestKeeper: &flushTestKeeper{atomicTestKeeper: &atomicTestKeeper{key: evmKey}},
+			keys: map[string]storetypes.StoreKey{
+				types.StoreKey:     evmKey,
+				banktypes.StoreKey: bankKey,
+			},
+		},
+		bankKey: bankKey,
+		keyFor:  func(a common.Address) []byte { return encodeBalanceKey(t, a, denom) },
+	}
+
+	addr, other := common.Address{1}, common.Address{2}
+	slot := common.Hash{1}
+	initialValue := common.Hash{2}
+	nativeValue := common.Hash{9}
+
+	require.NoError(t, keeper.SetAccount(ctx, addr, statedb.Account{Balance: uint256.NewInt(100)}))
+	keeper.SetState(ctx, addr, slot, initialValue.Bytes())
+
+	db := statedb.New(ctx, keeper, emptyTxConfig)
+	cache, err := db.GetCacheContext()
+	require.NoError(t, err)
+
+	// Flush an unrelated account once so observeNativeStorageWrites() is installed
+	// and incremental mode is active before the revert + native write sequence.
+	db.SetState(other, slot, initialValue)
+	require.NoError(t, flushAtPrecompileBoundary(db))
+
+	// Modify and revert a pre-existing account: dirties[addr] becomes 0, while
+	// stateObjects[addr] stays populated with dirtyStorage[slot] = initialValue.
+	snap := db.Snapshot()
+	db.SetState(addr, slot, common.Hash{3})
+	db.RevertToSnapshot(snap)
+
+	// Subsequent native writes to that clean account's slot and bank balance
+	// must stay in incremental mode and must not be overwritten by FlushToCacheCtx.
+	cache.KVStore(evmKey).Set(flushStorageKey(addr, slot), nativeValue.Bytes())
+	keeper.writeBalance(cache, addr, uint256.NewInt(200))
+
+	keeper.writes = flushWrites{}
+	require.NoError(t, flushAtPrecompileBoundary(db))
+	require.Zero(t, keeper.writes.setAccount)
+	require.Zero(t, keeper.writes.setState)
+	require.Equal(t, nativeValue, keeper.GetState(cache, addr, slot))
+	require.Equal(t, uint256.NewInt(200), keeper.readBalance(cache, addr))
 }

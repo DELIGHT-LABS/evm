@@ -45,9 +45,10 @@ type JournalEntry interface {
 // commit. These are tracked to be able to be reverted in the case of an execution
 // exception or request for reversal.
 type journal struct {
-	entries         []journalRecord        // Current changes tracked by the journal
-	dirties         map[common.Address]int // Dirty accounts and the number of changes
-	pendingAccounts map[common.Address]struct{}
+	entries           []journalRecord        // Current changes tracked by the journal
+	dirties           map[common.Address]int // Dirty accounts and the number of changes
+	pendingAccounts   map[common.Address]struct{}
+	dirtyCodeAccounts map[common.Address]struct{}
 }
 
 type journalRecord struct {
@@ -97,7 +98,23 @@ func (j *journal) append(entry JournalEntry) {
 		_, record.accountWasPending = j.pendingAccounts[*addr]
 		j.markAccountPending(*addr)
 	}
+	if change, ok := entry.(codeChange); ok && change.account != nil {
+		if j.dirtyCodeAccounts == nil {
+			j.dirtyCodeAccounts = make(map[common.Address]struct{})
+		}
+		j.dirtyCodeAccounts[*change.account] = struct{}{}
+	}
 	j.entries = append(j.entries, record)
+}
+
+// invalidateAccount marks addr pending due to an observed native store write
+// and records an undo entry so reverting past the write drops the hint.
+func (j *journal) invalidateAccount(addr common.Address) {
+	if _, pending := j.pendingAccounts[addr]; pending {
+		return
+	}
+	j.markAccountPending(addr)
+	j.append(accountInvalidationChange{account: addr})
 }
 
 func (j *journal) markAccountPending(addr common.Address) {
@@ -179,6 +196,9 @@ type (
 	accountFlushChange struct {
 		accounts []common.Address
 	}
+	accountInvalidationChange struct {
+		account common.Address
+	}
 	storageFlushChange struct {
 		object  *stateObject
 		pending map[common.Hash]struct{}
@@ -226,6 +246,7 @@ var (
 	_ JournalEntry = balanceChange{}
 	_ JournalEntry = nonceChange{}
 	_ JournalEntry = storageChange{}
+	_ JournalEntry = accountInvalidationChange{}
 	_ JournalEntry = storageFlushChange{}
 	_ JournalEntry = transientStorageChange{}
 	_ JournalEntry = codeChange{}
@@ -330,6 +351,12 @@ func (ch accountFlushChange) Revert(s *StateDB) {
 }
 
 func (ch accountFlushChange) Dirtied() *common.Address { return nil }
+
+func (ch accountInvalidationChange) Revert(s *StateDB) {
+	delete(s.journal.pendingAccounts, ch.account)
+}
+
+func (ch accountInvalidationChange) Dirtied() *common.Address { return nil }
 
 func (ch storageFlushChange) Revert(s *StateDB) {
 	obj := ch.object
