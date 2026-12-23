@@ -799,6 +799,8 @@ func (s *StateDB) Commit() error {
 	if s.writeCache != nil {
 		// fold the remaining dirty set into the precompile cache so the
 		// state changes are atomic.
+		s.flushingStorage = true
+		defer func() { s.flushingStorage = false }()
 		if err := s.commitWithCtx(s.cacheCtx, false, false); err != nil {
 			return err
 		}
