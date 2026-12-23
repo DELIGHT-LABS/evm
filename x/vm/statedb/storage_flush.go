@@ -31,9 +31,10 @@ func (s *StateDB) observeNativeStorageWrites() bool {
 	}
 	if !s.observesNativeWrites {
 		observed.SetWriteObserver(func(key []byte) {
-			if !s.invalidateFlushedStorage(key) {
-				s.noteNativeWrite(key)
+			if s.invalidateFlushedStorage(key) || s.invalidateFlushedEVMKey(key) {
+				return
 			}
+			s.noteNativeWrite(key)
 		})
 		s.observesNativeWrites = true
 		for _, other := range s.keeper.KVStoreKeys() {
@@ -47,8 +48,16 @@ func (s *StateDB) observeNativeStorageWrites() bool {
 			case authtypes.StoreKey:
 				if observer, ok := store.GetKVStore(other).(writeObserver); ok {
 					observer.SetWriteObserver(func(k []byte) {
-						if bytes.HasPrefix(k, authtypes.AddressStoreKeyPrefix.Bytes()) {
+						raw, ok := bytes.CutPrefix(k, authtypes.AddressStoreKeyPrefix.Bytes())
+						if !ok {
+							return
+						}
+						if len(raw) == 0 {
 							s.noteNativeWrite(k)
+							return
+						}
+						if len(raw) == common.AddressLength {
+							s.invalidateFlushedAccount(common.BytesToAddress(raw))
 						}
 					})
 				} else {
@@ -57,8 +66,13 @@ func (s *StateDB) observeNativeStorageWrites() bool {
 			case banktypes.StoreKey:
 				if observer, ok := store.GetKVStore(other).(writeObserver); ok {
 					observer.SetWriteObserver(func(k []byte) {
-						if _, ok, err := overrides.BalanceKeyAddress(k); ok || err != nil {
+						addr, ok, err := overrides.BalanceKeyAddress(k)
+						if err != nil {
 							s.noteNativeWrite(k)
+							return
+						}
+						if ok {
+							s.invalidateFlushedAccount(addr)
 						}
 					})
 				} else {
@@ -79,6 +93,9 @@ func (s *StateDB) invalidateFlushedStorage(key []byte) bool {
 		return true
 	}
 	addr := common.Address(key[:common.AddressLength])
+	if s.journal.dirties[addr] == 0 {
+		return true
+	}
 	obj := s.stateObjects[addr]
 	if obj == nil {
 		return true
@@ -86,18 +103,55 @@ func (s *StateDB) invalidateFlushedStorage(key []byte) bool {
 	slot := common.Hash(key[common.AddressLength:])
 	if _, dirty := obj.dirtyStorage[slot]; dirty {
 		obj.markStoragePending(slot)
-		s.journal.markAccountPending(addr)
+		s.journal.invalidateAccount(addr)
 	}
 	return true
+}
+
+func (s *StateDB) invalidateFlushedEVMKey(key []byte) bool {
+	if raw, ok := bytes.CutPrefix(key, types.KeyPrefixCodeHash); ok && len(raw) == common.AddressLength {
+		s.invalidateFlushedAccount(common.BytesToAddress(raw))
+		return true
+	}
+	if raw, ok := bytes.CutPrefix(key, types.KeyPrefixCode); ok && len(raw) == common.HashLength {
+		s.invalidateFlushedCode(raw)
+		return true
+	}
+	return false
+}
+
+func (s *StateDB) invalidateFlushedAccount(addr common.Address) {
+	if s.flushingStorage || s.journal.dirties[addr] == 0 {
+		return
+	}
+	if s.stateObjects[addr] == nil {
+		return
+	}
+	s.journal.invalidateAccount(addr)
+}
+
+func (s *StateDB) invalidateFlushedCode(codeHash []byte) {
+	if s.flushingStorage || bytes.Equal(codeHash, types.EmptyCodeHash) {
+		return
+	}
+	for addr := range s.journal.dirtyCodeAccounts {
+		if s.journal.dirties[addr] == 0 {
+			continue
+		}
+		obj := s.stateObjects[addr]
+		if obj != nil && obj.code != nil && obj.dirtyCode && len(obj.code) > 0 && bytes.Equal(obj.CodeHash(), codeHash) {
+			s.journal.invalidateAccount(addr)
+		}
+	}
 }
 
 type writeObserver interface {
 	SetWriteObserver(func([]byte))
 }
 
-// An account-affecting native write (non-storage EVM keys, auth account keys,
-// or EVM bank balance keys) can change account synchronization inputs. Keep the
-// account fallback for this StateDB, including after reverts.
+// Conservative fallback for unrecognized or malformed account-affecting keys
+// (e.g., unknown EVM keys or malformed auth/bank keys). Keep the full account
+// fallback for this StateDB, including after reverts.
 func (s *StateDB) noteNativeWrite(_ []byte) {
 	if !s.flushingStorage {
 		s.nativeWrites = true
