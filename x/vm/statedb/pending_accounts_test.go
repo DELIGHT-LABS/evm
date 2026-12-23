@@ -4,8 +4,16 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cosmos/evm/x/vm/store/snapshotmulti"
+	"github.com/cosmos/evm/x/vm/types"
+
+	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
+	"github.com/cosmos/cosmos-sdk/testutil"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 func TestPendingAccountsTracksDirtyChanges(t *testing.T) {
@@ -107,4 +115,54 @@ func TestPendingAccountsAndStorageNestedRollback(t *testing.T) {
 	require.Equal(t, common.Hash{}, keeper.GetState(cache, addr, slot))
 	require.Equal(t, common.Hash{}, keeper.GetState(cache, childAddr, slot))
 	require.EqualValues(t, 2, db.precompileScope.calls)
+}
+
+type commitObserverTestKeeper struct {
+	*pendingStorageTestKeeper
+}
+
+func (k *commitObserverTestKeeper) SetCode(ctx sdk.Context, codeHash, code []byte) {
+	key := append(append([]byte(nil), types.KeyPrefixCode...), codeHash...)
+	ctx.KVStore(k.key).Set(key, code)
+}
+
+func (k *commitObserverTestKeeper) SetAccount(ctx sdk.Context, addr common.Address, _ Account) error {
+	ctx.KVStore(k.key).Set(addr.Bytes(), []byte{1})
+	return nil
+}
+
+func TestCommitSuppressesNativeWriteObservers(t *testing.T) {
+	key := storetypes.NewKVStoreKey(types.StoreKey)
+	ctx := testutil.DefaultContext(key, storetypes.NewTransientStoreKey("evm_t"))
+	keeper := &commitObserverTestKeeper{pendingStorageTestKeeper: &pendingStorageTestKeeper{key: key}}
+	db := New(ctx, keeper, NewEmptyTxConfig())
+	_, err := db.GetCacheContext()
+	require.NoError(t, err)
+	require.True(t, db.snapshotter.(*snapshotmulti.Store).EnableJournal())
+
+	addr := common.Address{1}
+	slot, value := common.Hash{1}, common.Hash{2}
+	code := []byte{0x60, 0x00}
+	codeHash := crypto.Keccak256Hash(code)
+
+	obj := db.createObject(addr)
+	obj.SetCode(codeHash, code)
+	obj.SetState(slot, value)
+
+	// Install write observers via an initial flush, then clear pending markers.
+	require.NoError(t, db.FlushToCacheCtx())
+	require.True(t, db.observesNativeWrites)
+	require.False(t, db.nativeWrites)
+	require.Empty(t, db.journal.pendingAccounts)
+	require.Empty(t, obj.pendingStorage)
+
+	entriesBefore := db.journal.length()
+	require.NoError(t, db.Commit())
+
+	// Commit must suppress write observer callbacks (no rescan/invalidation/fallback).
+	require.False(t, db.flushingStorage)
+	require.False(t, db.nativeWrites)
+	require.Equal(t, entriesBefore, db.journal.length())
+	require.Empty(t, db.journal.pendingAccounts)
+	require.Empty(t, obj.pendingStorage)
 }
