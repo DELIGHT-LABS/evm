@@ -20,6 +20,9 @@ func (s *StateDB) AttachTracerManager(manager *vmtracer.Manager) {
 	s.ctx = vmtracer.WithManager(s.ctx, manager)
 	if s.writeCache != nil {
 		s.cacheCtx = vmtracer.WithManager(s.cacheCtx, manager)
+		if !s.nestedPrecompile {
+			s.initPrecompileBudget()
+		}
 	}
 }
 
@@ -28,6 +31,9 @@ func (s *StateDB) DetachTracerManager() {
 	s.ctx = vmtracer.WithoutManager(s.ctx)
 	if s.writeCache != nil {
 		s.cacheCtx = vmtracer.WithoutManager(s.cacheCtx)
+	}
+	if !s.nestedPrecompile && s.precompileScope != nil {
+		s.precompileScope.resolve = nil
 	}
 }
 

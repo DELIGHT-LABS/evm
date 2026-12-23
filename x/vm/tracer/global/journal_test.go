@@ -66,9 +66,9 @@ func TestObservationIdentitySessionAndAncestorRollback(t *testing.T) {
 	require.Equal(t, uint64(1), local[0].ParentCallID)
 	require.NotEqual(t, local[1].ObservationID, local[2].ObservationID)
 	local[1].Amount.SetInt64(999)
-	local[3].Log.Data[0] = 99
 	require.Equal(t, int64(3), collector.Observations()[2].Amount.Int64())
-	require.Equal(t, byte(1), collector.Observations()[4].Log.Data[0])
+	require.Nil(t, collector.Observations()[4].Log.Data)
+	require.True(t, collector.Observations()[4].HasLogDataDigest)
 	require.NoError(t, m.ExecutionError())
 }
 

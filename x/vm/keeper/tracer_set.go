@@ -17,6 +17,12 @@ func (k *Keeper) SetGlobalTracerFactories(factories ...vmtracer.GlobalFactory) *
 	return k
 }
 
+// GlobalTracerFactories returns a copy of the currently configured global
+// tracer factories.
+func (k *Keeper) GlobalTracerFactories() []vmtracer.GlobalFactory {
+	return append([]vmtracer.GlobalFactory(nil), k.globalTracerFactories...)
+}
+
 // prepareTracing preserves an explicitly selected tracer (such as a
 // debug RPC tracer) while installing the application's global and session hooks.
 func (k Keeper) prepareTracing(

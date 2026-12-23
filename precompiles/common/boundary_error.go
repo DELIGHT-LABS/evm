@@ -10,6 +10,11 @@ import (
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 )
 
+// RevertDataCarrier keeps existing chain precompiles on the shared VM error contract.
+//
+// Deprecated: use evmtypes.RevertDataCarrier.
+type RevertDataCarrier = evmtypes.RevertDataCarrier
+
 // ErrorResolution preserves Cosmos classification for caller-owned logging.
 // Translation is populated only when the Cosmos tier was reached.
 type ErrorResolution struct {
