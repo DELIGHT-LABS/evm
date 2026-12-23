@@ -1,6 +1,7 @@
 name: DELIGHT / System Test
 
 on:
+  workflow_call:
   workflow_dispatch:
   pull_request:
     branches:
@@ -75,6 +76,13 @@ jobs:
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: stable
+
+      - name: Checkout system-test contracts dependency
+        shell: bash
+        run: |
+          if git config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null | grep -q 'tests/systemtests/Counter/lib/forge-std'; then
+            git submodule update --init -- tests/systemtests/Counter/lib/forge-std
+          fi
 
       - name: Run system tests
         run: make test-system

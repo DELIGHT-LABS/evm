@@ -1,6 +1,7 @@
 name: DELIGHT / Tests
 
 on:
+  workflow_call:
   workflow_dispatch:
   pull_request:
     branches:
@@ -83,7 +84,7 @@ jobs:
             packages: ./tests/integration
             args: >-
               -v
-              -run='^(TestKeeperTestSuite|TestNestedEVMExtensionCallSuite|TestGenesisTestSuite|TestVmAnteTestSuite|TestIterateContracts)'
+              -run='^(TestKeeperTestSuite|TestNestedEVMExtensionCallSuite|TestGenesisTestSuite|TestVmAnteTestSuite|TestIterateContracts|TestMsgEthereumTxDispatchedByAnotherMsg)'
           - suite: integration-erc20
             packages: ./tests/integration
             args: >-
@@ -98,7 +99,7 @@ jobs:
             packages: ./tests/integration
             args: >-
               -v
-              -run='^(TestBackend|TestEIP712TestSuite|TestKVIndexer|TestLedgerTestSuite|TestFeeMarketKeeperTestSuite)'
+              -run='^(TestBackend|TestEIP712TestSuite|TestKVIndexer|TestLedgerTestSuite|TestFeeMarketKeeperTestSuite|TestPreciseBankGenesis|TestPreciseBankKeeper)'
           - suite: integration-ante
             packages: ./tests/integration/ante
             args: ""
@@ -132,10 +133,20 @@ jobs:
             evmd/go.sum
 
       - name: Test evmd module
-        run: >-
-          make test-evmd
-          PACKAGES_EVMD='${{ matrix.packages }}'
-          EXTRA_ARGS="${{ matrix.args }}"
+        shell: bash
+        run: |
+          packages=()
+          for pkg in ${{ matrix.packages }}; do
+            dir="${pkg%/...}"
+            if [ -d "evmd/${dir}" ]; then
+              packages+=("$pkg")
+            fi
+          done
+          if [ "${#packages[@]}" -eq 0 ]; then
+            echo "No matching packages in evmd for suite ${{ matrix.suite }}; skipping."
+            exit 0
+          fi
+          make test-evmd PACKAGES_EVMD="${packages[*]}" EXTRA_ARGS="${{ matrix.args }}"
 
   scripts:
     name: Scripts

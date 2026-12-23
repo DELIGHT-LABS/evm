@@ -1,0 +1,126 @@
+name: DELIGHT / Reusable CI
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.filter.outputs.build }}
+      lint: ${{ steps.filter.outputs.lint }}
+      test: ${{ steps.filter.outputs.test }}
+      system_test: ${{ steps.filter.outputs.system_test }}
+      jsonrpc: ${{ steps.filter.outputs.jsonrpc }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Determine workflows to run
+        id: filter
+        shell: bash
+        run: |
+          event="${{ github.event_name }}"
+          build="false"
+          lint="false"
+          test="false"
+          system_test="false"
+          jsonrpc="false"
+
+          if [ "$event" = "workflow_dispatch" ] || [ "$event" = "merge_group" ]; then
+            build="true"
+            lint="true"
+            test="true"
+            system_test="true"
+            jsonrpc="true"
+          else
+            if [ "$event" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              changed=$(git diff --name-only HEAD^1 HEAD)
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              changed=$(git diff --name-only HEAD~1 HEAD)
+            else
+              changed=""
+            fi
+
+            if [ -z "$changed" ]; then
+              build="true"
+              test="true"
+              system_test="true"
+              jsonrpc="true"
+              if [ "$event" = "pull_request" ]; then
+                lint="true"
+              fi
+            else
+              if [ "$event" = "pull_request" ] && echo "$changed" | grep -qvE '^\.mergify\.yml$'; then
+                lint="true"
+              fi
+
+              if echo "$changed" | grep -qE '^\.github/workflows/(delight-ci|reusable-delight-ci)\.yml$'; then
+                build="true"
+                test="true"
+                system_test="true"
+                jsonrpc="true"
+              else
+                if echo "$changed" | grep -qE '^(\.github/workflows/delight-build\.yml|Makefile|(evmd/)?go\.(mod|sum))$|\.go$'; then
+                  build="true"
+                fi
+                if echo "$changed" | grep -qE '^(\.github/workflows/delight-test\.yml|Makefile|(evmd/)?go\.(mod|sum)|scripts/)|\.go$'; then
+                  test="true"
+                fi
+                if echo "$changed" | grep -qE '^(\.github/workflows/delight-system-test\.yml|Makefile|(evmd/)?go\.(mod|sum)|tests/systemtests/|scripts/)|\.(go|sol)$'; then
+                  system_test="true"
+                fi
+                if echo "$changed" | grep -qE '^(\.github/workflows/delight-jsonrpc-compatibility\.yml|Makefile|(evmd/)?go\.(mod|sum)|tests/jsonrpc/|rpc/|evmd/)|\.go$'; then
+                  jsonrpc="true"
+                fi
+              fi
+            fi
+          fi
+
+          echo "build=${build}" >> "$GITHUB_OUTPUT"
+          echo "lint=${lint}" >> "$GITHUB_OUTPUT"
+          echo "test=${test}" >> "$GITHUB_OUTPUT"
+          echo "system_test=${system_test}" >> "$GITHUB_OUTPUT"
+          echo "jsonrpc=${jsonrpc}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    uses: DELIGHT-LABS/evm/.github/workflows/delight-build.yml@main-delight
+    permissions:
+      contents: read
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    uses: DELIGHT-LABS/evm/.github/workflows/delight-lint.yml@main-delight
+    permissions:
+      contents: read
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    uses: DELIGHT-LABS/evm/.github/workflows/delight-test.yml@main-delight
+    permissions:
+      contents: read
+
+  system-test:
+    needs: changes
+    if: needs.changes.outputs.system_test == 'true'
+    uses: DELIGHT-LABS/evm/.github/workflows/delight-system-test.yml@main-delight
+    permissions:
+      contents: read
+
+  jsonrpc-compatibility:
+    needs: changes
+    if: needs.changes.outputs.jsonrpc == 'true'
+    uses: DELIGHT-LABS/evm/.github/workflows/delight-jsonrpc-compatibility.yml@main-delight
+    permissions:
+      contents: read
