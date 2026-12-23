@@ -536,6 +536,27 @@ func (suite *StateDBTestSuite) TestLog() {
 	suite.Require().Equal(expecedLog, db.Logs()[1])
 }
 
+func (suite *StateDBTestSuite) TestEmitLogsForBurnAccountsAtTransactionBoundary() {
+	// Setup: Mark one account for destruction and fund it before finalization.
+	db := statedb.New(newTestCtx(), mocks.NewEVMKeeper(), emptyTxConfig)
+	db.CreateAccount(address)
+	db.SelfDestruct(address)
+	balance := uint256.NewInt(10)
+	db.AddBalance(address, balance, tracing.BalanceChangeUnspecified)
+
+	// Test: Finalize the pending burn log once at the transaction boundary.
+	db.EmitLogsForBurnAccounts()
+
+	// Assertion: The boundary records the remaining balance and leaves destruction pending.
+	expected := ethtypes.EthBurnLog(address, balance)
+	logs := db.Logs()
+	suite.Require().Len(logs, 1)
+	suite.Require().Equal(expected.Address, logs[0].Address)
+	suite.Require().Equal(expected.Topics, logs[0].Topics)
+	suite.Require().Equal(expected.Data, logs[0].Data)
+	suite.Require().True(db.HasSelfDestructed(address))
+}
+
 func (suite *StateDBTestSuite) TestRefund() {
 	testCases := []struct {
 		name      string

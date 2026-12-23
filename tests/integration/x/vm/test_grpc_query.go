@@ -20,6 +20,8 @@ import (
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	rpctypes "github.com/cosmos/evm/rpc/types"
 	"github.com/cosmos/evm/server"
@@ -1197,7 +1199,21 @@ func (s *KeeperTestSuite) TestEstimateGasTxTraceIndexMatchesApply() {
 	s.SetupTest()
 
 	evmKeeper := s.Network.App.GetEVMKeeper()
-	evmKeeper.SetGlobalTracerFactories(vmglobaltracer.TxTraceFactory)
+	estimateLimits := make(map[uint64]struct{})
+	estimateJournals := make(map[vmtracer.GlobalTracer]struct{})
+	var appliedLimit uint64
+	evmKeeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+		if execution.Commit {
+			appliedLimit = execution.Message.GasLimit
+		} else {
+			estimateLimits[execution.Message.GasLimit] = struct{}{}
+			_, reused := estimateJournals[tracer]
+			s.Require().False(reused, "each estimate probe must own a fresh Collector")
+			estimateJournals[tracer] = struct{}{}
+		}
+		return ctx, tracer
+	})
 	hook := &txTraceByReceiptIndexHook{}
 	evmKeeper.SetHooks(keeper.NewMultiEvmHooks(hook))
 
@@ -1221,6 +1237,8 @@ func (s *KeeperTestSuite) TestEstimateGasTxTraceIndexMatchesApply() {
 		ProposerAddress: queryCtx.BlockHeader().ProposerAddress,
 	})
 	s.Require().NoError(err)
+	s.Require().Greater(len(estimateLimits), 1)
+	s.Require().Contains(estimateLimits, estimate.Gas, "the winning probe must use the estimated limit")
 	s.Require().Equal(statedb.NewEmptyTxConfig().TxIndex, hook.ReceiptIndex)
 	s.Require().Greater(hook.Touches, 0)
 	estimateTouches := hook.Touches
@@ -1243,6 +1261,7 @@ func (s *KeeperTestSuite) TestEstimateGasTxTraceIndexMatchesApply() {
 	response, err := evmKeeper.ApplyTransaction(applyCtx, ethTx)
 	s.Require().NoError(err)
 	s.Require().False(response.Failed())
+	s.Require().Equal(ethTx.Gas(), appliedLimit)
 	s.Require().Equal(txConfig.TxIndex, hook.ReceiptIndex)
 	s.Require().Equal(uint(applyTxIndex), hook.ReceiptIndex)
 	s.Require().Equal(estimateTouches, hook.Touches)
@@ -1915,6 +1934,133 @@ func (s *KeeperTestSuite) TestEstimateGasCandidateStateIsDiscardedAndHooksSeePos
 	s.Require().Equal(recipientBefore, evmKeeper.GetBalance(s.Network.GetContext(), recipient))
 }
 
+func (s *KeeperTestSuite) TestEstimateGasIsolatesCollectorAndStateAcrossProbes() {
+	for _, withHooks := range []bool{false, true} {
+		s.Run(fmt.Sprintf("hooks=%t", withHooks), func() {
+			// Setup: Use the same storage-and-log fixture with and without a post-tx hook.
+			s.SetupTest()
+			ctx := s.Network.GetQueryContext()
+			k := s.Network.App.GetEVMKeeper()
+			sender := s.Keyring.GetAddr(0)
+			contract := common.HexToAddress("0xeeef")
+			slot := common.Hash{}
+			db := statedb.New(ctx, k, statedb.NewEmptyTxConfig())
+			// Emit slot 0 as a LOG1 topic, then write 1 to it.
+			db.SetCode(contract, common.FromHex("0x60005460006000a1600160005500"), tracing.CodeChangeUnspecified)
+			s.Require().NoError(db.Commit())
+
+			type probe struct {
+				gasLimit  uint64
+				collector vmglobaltracer.Collector
+			}
+			var probes []probe
+			k.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+				s.Require().False(execution.Commit)
+				ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+				collector := tracer.(vmglobaltracer.Collector)
+				s.Require().Zero(collector.LastObservationID())
+				s.Require().NoError(collector.ExecutionError())
+				probes = append(probes, probe{execution.Message.GasLimit, collector})
+				return ctx, tracer
+			})
+
+			var successfulHooks int
+			if withHooks {
+				k.SetHooks(&testHooks{estimateProcessing: func(ctx sdk.Context, _ common.Address, _ core.Message, receipt *gethtypes.Receipt) error {
+					trace, err := vmglobaltracer.GetTxTrace(ctx, uint64(receipt.TransactionIndex))
+					if err != nil {
+						return err
+					}
+					s.Require().GreaterOrEqual(len(trace), 2)
+					succeeded := receipt.Status == gethtypes.ReceiptStatusSuccessful
+					s.Require().Equal(succeeded, trace[len(trace)-1].Status.Success)
+					state := statedb.New(ctx, k, statedb.NewEmptyTxConfig()).GetState(contract, slot)
+					if succeeded {
+						successfulHooks++
+						s.Require().Equal(common.BigToHash(big.NewInt(1)), state)
+						s.Require().Len(receipt.Logs, 1)
+					} else {
+						s.Require().Equal(slot, state)
+						s.Require().Empty(receipt.Logs)
+					}
+					return nil
+				}})
+			}
+			s.Require().Equal(withHooks, k.HasHooks())
+
+			const gasCap = uint64(600_000)
+			gas := hexutil.Uint64(2 * gasCap)
+			args, err := json.Marshal(types.TransactionArgs{From: &sender, To: &contract, Gas: &gas})
+			s.Require().NoError(err)
+			req := &types.EthCallRequest{Args: args, ProposerAddress: ctx.BlockHeader().ProposerAddress}
+
+			// Cleanup: Remove the test factory from this subtest's Keeper.
+			s.T().Cleanup(func() { k.SetGlobalTracerFactories() })
+
+			for _, invalidCap := range []uint64{0, ethparams.TxGas - 1} {
+				// Test: Estimate gas with a cap below the intrinsic minimum.
+				req.GasCap = invalidCap
+				_, err = s.Network.GetEvmClient().EstimateGas(ctx, req)
+
+				// Assert: The request fails before any probe starts.
+				s.Require().Equal(codes.InvalidArgument, status.Code(err))
+				s.Require().Empty(probes, "invalid requests must not start a probe")
+			}
+
+			// Test: Estimate gas with a cap that allows successful and OOG probes.
+			req.GasCap = gasCap
+			estimate, err := s.Network.GetEvmClient().EstimateGas(ctx, req)
+
+			// Assert: Each probe owns its journal and starts with the original state.
+			s.Require().NoError(err)
+			s.Require().Greater(len(probes), 1)
+			s.Require().Equal(gasCap, probes[0].gasLimit)
+			s.Require().Equal(slot, statedb.New(ctx, k, statedb.NewEmptyTxConfig()).GetState(contract, slot))
+
+			seen := make(map[vmglobaltracer.Collector]bool)
+			var sawOutOfGas, sawWinningProbe bool
+			for _, probe := range probes {
+				s.Require().False(seen[probe.collector], "each probe must own its journal")
+				seen[probe.collector] = true
+				s.Require().LessOrEqual(probe.gasLimit, gasCap)
+				s.Require().NoError(probe.collector.Error())
+				trace := probe.collector.Observations()
+				s.Require().GreaterOrEqual(len(trace), 2)
+				s.Require().Equal(uint64(1), trace[0].ObservationID)
+				s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
+				s.Require().Equal(probe.gasLimit-ethparams.TxGas, trace[0].Gas)
+				exit := trace[len(trace)-1]
+				s.Require().Equal(vmtracer.CallExit, exit.Kind)
+				s.Require().Equal(trace[0].CallID, exit.CallID)
+				if exit.Err != nil {
+					s.Require().ErrorIs(exit.Err, vm.ErrOutOfGas)
+					s.Require().True(exit.Reverted)
+					sawOutOfGas = true
+				} else if probe.gasLimit == estimate.Gas {
+					sawWinningProbe = true
+				}
+				logs := 0
+				for _, observation := range trace {
+					if observation.Kind == vmtracer.Log {
+						logs++
+						s.Require().Equal([]common.Hash{slot}, observation.Log.Topics, "the probe must read the original storage")
+						s.Require().Equal(exit.Reverted, observation.Status.Reverted)
+					}
+				}
+				s.Require().LessOrEqual(logs, 1)
+				if exit.Err == nil {
+					s.Require().Equal(1, logs)
+				}
+			}
+			s.Require().True(sawOutOfGas)
+			s.Require().True(sawWinningProbe)
+			if withHooks {
+				s.Require().Positive(successfulHooks)
+			}
+		})
+	}
+}
+
 func (s *KeeperTestSuite) TestEstimateGasHookSeesStateOverrideWithoutLeakingIt() {
 	s.SetupTest()
 
@@ -2141,6 +2287,96 @@ func getDefaultTraceTxRequest(unitNetwork network.Network) *types.QueryTraceTxRe
 		BlockTime:   ctx.BlockTime(),
 		TraceConfig: &types.TraceConfig{},
 	}
+}
+
+func (s *KeeperTestSuite) TestTraceTxUsesEffectiveGasForReplayCollectors() {
+	// Setup: Let the first predecessor store 1, the second attempt to store 2
+	// and revert, and the traced transaction read back the slot.
+	s.SetupTest()
+	ctx := s.Network.GetContext()
+	k := s.Network.App.GetEVMKeeper()
+	contract := common.HexToAddress("0xeeef")
+	db := statedb.New(ctx, k, statedb.NewEmptyTxConfig())
+	code := common.FromHex("0x3615601e576000358060005560006000a0600214601857005b60006000fd5b60005460005260206000f3")
+	db.SetCode(contract, code, tracing.CodeChangeUnspecified)
+	s.Require().NoError(db.Commit())
+
+	first, err := s.Factory.GenerateSignedMsgEthereumTx(s.Keyring.GetPrivKey(0), types.EvmTxArgs{
+		To: &contract, Input: common.BigToHash(big.NewInt(1)).Bytes(), GasLimit: 90_000, GasPrice: big.NewInt(0),
+	})
+	s.Require().NoError(err)
+	reverted, err := s.Factory.GenerateSignedMsgEthereumTx(s.Keyring.GetPrivKey(1), types.EvmTxArgs{
+		To: &contract, Input: common.BigToHash(big.NewInt(2)).Bytes(), GasLimit: 60_000_000, GasPrice: big.NewInt(0),
+	})
+	s.Require().NoError(err)
+	target, err := s.Factory.GenerateSignedMsgEthereumTx(s.Keyring.GetPrivKey(0), types.EvmTxArgs{
+		To: &contract, GasLimit: 120_000, GasPrice: big.NewInt(0),
+	})
+	s.Require().NoError(err)
+
+	var executions []vmtracer.ExecutionInfo
+	var collectors []vmglobaltracer.Collector
+	k.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+		ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+		executions = append(executions, execution)
+		collectors = append(collectors, tracer.(vmglobaltracer.Collector))
+		return ctx, tracer
+	})
+	req := getDefaultTraceTxRequest(s.Network)
+	req.BlockNumber = ctx.BlockHeight()
+	req.ProposerAddress = ctx.BlockHeader().ProposerAddress
+	req.Predecessors = []*types.MsgEthereumTx{&first, &reverted}
+	req.Msg = &target
+
+	// Cleanup: Remove the test factory.
+	s.T().Cleanup(func() { k.SetGlobalTracerFactories() })
+
+	// Test: Replay both predecessors and trace the reader through the query handler.
+	response, err := s.Network.GetEvmClient().TraceTx(ctx, req)
+
+	// Assert: Each replay step owns its journal and uses its effective gas limit.
+	s.Require().NoError(err)
+	s.Require().Len(executions, 3)
+	s.Require().Len(collectors, 3)
+	s.Require().NotSame(collectors[0], collectors[1])
+	s.Require().NotSame(collectors[1], collectors[2])
+	for i, want := range []struct {
+		msg      *types.MsgEthereumTx
+		gasLimit uint64
+		txIndex  uint64
+		emitsLog bool
+		reverted bool
+	}{
+		{msg: &first, gasLimit: first.AsTransaction().Gas(), txIndex: 0, emitsLog: true},
+		{msg: &reverted, gasLimit: 50_000_000, txIndex: 1, emitsLog: true, reverted: true},
+		{msg: &target, gasLimit: target.AsTransaction().Gas(), txIndex: 2},
+	} {
+		s.Require().Equal(want.msg.AsTransaction().Hash(), executions[i].TxHash)
+		s.Require().Equal(want.gasLimit, executions[i].Message.GasLimit)
+		s.Require().Equal(want.txIndex, executions[i].TxIndex)
+		s.Require().True(executions[i].Commit)
+		s.Require().NoError(collectors[i].Error())
+		trace := collectors[i].Observations()
+		s.Require().GreaterOrEqual(len(trace), 2)
+		s.Require().Equal(uint64(1), trace[0].ObservationID)
+		s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
+		s.Require().Equal(vmtracer.CallExit, trace[len(trace)-1].Kind)
+		s.Require().Equal(want.reverted, trace[len(trace)-1].Status.Reverted)
+		if want.emitsLog {
+			s.Require().Len(trace, 3)
+			s.Require().Equal(vmtracer.Log, trace[1].Kind)
+			s.Require().Equal(want.reverted, trace[1].Status.Reverted)
+		}
+	}
+
+	var result struct {
+		Failed      bool          `json:"failed"`
+		ReturnValue hexutil.Bytes `json:"returnValue"`
+	}
+	s.Require().NoError(json.Unmarshal(response.Data, &result))
+	s.Require().False(result.Failed)
+	s.Require().Equal(hexutil.Bytes(common.BigToHash(big.NewInt(1)).Bytes()), result.ReturnValue)
+	s.Require().Equal(common.Hash{}, statedb.New(ctx, k, statedb.NewEmptyTxConfig()).GetState(contract, common.Hash{}))
 }
 
 func (s *KeeperTestSuite) TestTraceTx() {
@@ -3367,35 +3603,73 @@ func (s *KeeperTestSuite) TestEthCall() {
 }
 
 func (s *KeeperTestSuite) TestEthCallInstallsApplicationTracer() {
+	// Setup: Deploy a fixture that writes storage and emits a log.
 	s.SetupTest()
 
 	evmKeeper := s.Network.App.GetEVMKeeper()
-	var collector vmglobaltracer.Collector
-	evmKeeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
-		s.Require().False(execution.Commit)
-		_, ok := vmtracer.FromContext(ctx)
-		s.Require().True(ok)
-		collector = vmglobaltracer.NewCollector()
-		return ctx, collector
-	})
-
+	const requestGasCap = uint64(50_000)
+	requestedGas := hexutil.Uint64(2 * requestGasCap)
 	sender := s.Keyring.GetAddr(0)
-	recipient := s.Keyring.GetAddr(1)
-	args, err := json.Marshal(types.TransactionArgs{
-		From: &sender,
-		To:   &recipient,
-	})
-	s.Require().NoError(err)
+	recipient := common.HexToAddress("0xeeef")
+	ctx := s.Network.GetContext()
+	db := statedb.New(ctx, evmKeeper, statedb.NewEmptyTxConfig())
+	// Write 1 to slot 0 and emit a log with topic 1.
+	db.SetCode(recipient, common.FromHex("0x6001600055600160006000a100"), tracing.CodeChangeUnspecified)
+	s.Require().NoError(db.Commit())
 
-	res, err := s.Network.GetEvmClient().EthCall(s.Network.GetContext(), &types.EthCallRequest{
-		Args:            args,
-		GasCap:          config.DefaultGasCap,
-		ProposerAddress: s.Network.GetContext().BlockHeader().ProposerAddress,
-	})
-	s.Require().NoError(err)
-	s.Require().False(res.Failed())
-	s.Require().NotNil(collector)
-	s.Require().NotEmpty(collector.Observations())
+	for _, tc := range []struct {
+		name       string
+		cap        uint64
+		gas        *hexutil.Uint64
+		wantGas    uint64
+		wantBudget uint64
+	}{
+		{name: "explicit cap clamps request", cap: requestGasCap, gas: &requestedGas, wantGas: requestGasCap, wantBudget: vmglobaltracer.DefaultObservationBudget},
+		{name: "omitted cap preserves requested gas", gas: &requestedGas, wantGas: uint64(requestedGas), wantBudget: vmglobaltracer.DefaultObservationBudget},
+		{name: "omitted cap and gas use the direct query default", wantGas: math.MaxUint64 / 2, wantBudget: vmglobaltracer.MaxObservationBudget},
+	} {
+		s.Run(tc.name, func() {
+			// Setup: Capture the Collector and gas limit for this request.
+			var collector vmglobaltracer.Collector
+			evmKeeper.SetGlobalTracerFactories(func(ctx sdk.Context, execution vmtracer.ExecutionInfo) (sdk.Context, vmtracer.GlobalTracer) {
+				s.Require().False(execution.Commit)
+				s.Require().Equal(tc.wantGas, execution.Message.GasLimit)
+				_, ok := vmtracer.FromContext(ctx)
+				s.Require().True(ok)
+				ctx, tracer := vmglobaltracer.TxTraceFactory(ctx, execution)
+				collector = tracer.(vmglobaltracer.Collector)
+				return ctx, tracer
+			})
+			args, err := json.Marshal(types.TransactionArgs{From: &sender, To: &recipient, Gas: tc.gas})
+			s.Require().NoError(err)
+
+			// Cleanup: Clear the factory before the next case reuses the Keeper.
+			s.T().Cleanup(func() { evmKeeper.SetGlobalTracerFactories() })
+
+			// Test: Simulate the call through the EVM query handler.
+			res, err := s.Network.GetEvmClient().EthCall(ctx, &types.EthCallRequest{
+				Args:            args,
+				GasCap:          tc.cap,
+				ProposerAddress: ctx.BlockHeader().ProposerAddress,
+			})
+
+			// Assert: The trace uses the effective gas and the write stays in the simulation.
+			s.Require().NoError(err)
+			s.Require().False(res.Failed())
+			s.Require().NotNil(collector)
+			s.Require().Equal(tc.wantBudget, collector.ObservationBudget())
+			s.Require().NoError(collector.Error())
+			trace := collector.Observations()
+			s.Require().Len(trace, 3)
+			s.Require().Equal(vmtracer.CallEnter, trace[0].Kind)
+			s.Require().Equal(tc.wantGas-ethparams.TxGas, trace[0].Gas)
+			s.Require().Equal(vmtracer.Log, trace[1].Kind)
+			s.Require().Equal([]*gethtypes.Log{trace[1].Log}, types.LogsToEthereum(res.Logs))
+			s.Require().Equal(vmtracer.CallExit, trace[2].Kind)
+			s.Require().True(trace[2].Status.Success)
+			s.Require().Equal(common.Hash{}, statedb.New(ctx, evmKeeper, statedb.NewEmptyTxConfig()).GetState(recipient, common.Hash{}))
+		})
+	}
 }
 
 func (s *KeeperTestSuite) TestBalance() {

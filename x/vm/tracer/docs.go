@@ -13,6 +13,28 @@
 // for each top-level EVM execution, producing an execution-local collector and
 // hooks.
 //
+// For the standard gas schedule, the default collector uses the larger of its
+// legacy 100,000-record allowance and 12 + floor(Message.GasLimit / 5), capped
+// at MaxObservationBudget (5,000,012 records, the 25,000,000-gas equivalent).
+// The input is the effective execution limit passed to the VM, before refunds.
+// The fixed term covers the root frame and its possible destruction records.
+// The per-gas term covers child frames and metered native work. Verkle keeps the
+// legacy allowance because it uses a different gas schedule.
+//
+// The record budget counts observations, while payload retention is bounded
+// structurally: call outputs are omitted, call inputs are truncated to their
+// policy-relevant prefix (DefaultInputPrefixBytes or ERC20InputPrefixBytes)
+// unless retained by CollectorOptions.FullInputPredicate, and non-ERC20-Transfer
+// log payloads are hashed on the fly into LogDataDigest. Consumers that only
+// stream observations via Observe(...) can additionally enable
+// CollectorOptions.StreamOnly to avoid retaining the observation slice in
+// memory (keeping O(call depth) active frames only), and
+// CollectorOptions.SkipBalanceChanges to omit the OnBalanceChange hook when
+// balance deltas are unused. Apps adding native
+// precompiles must still account for the observation records their extensions
+// produce. Explicit collectors created with NewCollectorWithBudget or
+// NewCollectorWithOptions use the specified record limit.
+//
 // # Recommended EVM execution APIs
 //
 // Prefer keeper entry points that manage tracing for the caller:
