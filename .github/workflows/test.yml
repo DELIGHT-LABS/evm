@@ -2,8 +2,6 @@ name: Tests
 on:
   merge_group:
   pull_request:
-    paths-ignore:
-      - ".mergify.yml"
   push:
     branches:
       - main
@@ -76,3 +74,4 @@ jobs:
         run: |
           make test-scripts
         if: env.GIT_DIFF
+
