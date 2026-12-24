@@ -12,10 +12,13 @@ on:
       - "release/v0.*.x-maroo"
     paths:
       - ".github/workflows/delight-jsonrpc-compatibility.yml"
+      - ".github/scripts/check_jsonrpc_summary.py"
       - "tests/jsonrpc/**"
       - "rpc/**"
       - "evmd/**"
       - "**/*.go"
+      - "precompiles/**/abi.json"
+      - "contracts/solidity/*.json"
       - "go.mod"
       - "go.sum"
       - "evmd/go.mod"
@@ -32,10 +35,13 @@ on:
       - "release/v0.*.x-maroo"
     paths:
       - ".github/workflows/delight-jsonrpc-compatibility.yml"
+      - ".github/scripts/check_jsonrpc_summary.py"
       - "tests/jsonrpc/**"
       - "rpc/**"
       - "evmd/**"
       - "**/*.go"
+      - "precompiles/**/abi.json"
+      - "contracts/solidity/*.json"
       - "go.mod"
       - "go.sum"
       - "evmd/go.mod"
@@ -80,16 +86,4 @@ jobs:
           set -e
 
           cat test_output.log
-
-          failed_count=$(sed -nE 's/.*Failed:[[:space:]]*([0-9]+).*/\1/p' test_output.log | tail -1)
-          failed_count=${failed_count:-0}
-
-          if [ "$failed_count" -gt 0 ]; then
-            echo "Found $failed_count failed JSON-RPC compatibility tests"
-            exit 1
-          fi
-
-          if [ "$test_status" -ne 0 ]; then
-            echo "JSON-RPC compatibility infrastructure exited with status $test_status"
-            exit "$test_status"
-          fi
+          python3 .github/scripts/check_jsonrpc_summary.py "$test_status" test_output.log
