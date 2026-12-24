@@ -8,7 +8,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+<<<<<<< HEAD
       pull-requests: write
+=======
+      pull-requests: write # For reading the PR and adding the label    
+>>>>>>> 0f3101c (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
     steps:
       - uses: actions/checkout@v6
 
