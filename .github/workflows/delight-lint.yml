@@ -10,12 +10,10 @@ on:
       - "release/v0.*.x-delight"
       - "release/v0.*.x-xpla"
       - "release/v0.*.x-maroo"
-    paths-ignore:
-      - ".mergify.yml"
   merge_group:
 
 concurrency:
-  group: delight-lint-${{ github.ref }}
+  group: delight-lint-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
@@ -30,7 +28,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check Go diff
+        if: github.event_name == 'pull_request'
+        uses: technote-space/get-diff-action@v6.1.2
+        with:
+          DIFF_FILTER: AMRCD
+          PATTERNS: |
+            .github/workflows/delight-lint.yml
+            .golangci.yml
+            **/**.go
+            go.mod
+            go.sum
+            evmd/go.mod
+            evmd/go.sum
+            Makefile
+            *.toml
+
       - name: Setup Go
+        if: github.event_name != 'pull_request' || env.GIT_DIFF
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -41,6 +56,7 @@ jobs:
             evmd/go.sum
 
       - name: Run Go linting
+        if: github.event_name != 'pull_request' || env.GIT_DIFF
         run: make lint-go
 
   markdown:
@@ -51,12 +67,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check Markdown diff
+        if: github.event_name == 'pull_request'
+        uses: technote-space/get-diff-action@v6.1.2
+        with:
+          DIFF_FILTER: AMRCD
+          PATTERNS: |
+            .github/workflows/delight-lint.yml
+            **/*.md
+            .markdownlint.yml
+            .markdownlintignore
+
       - name: Setup Node
+        if: github.event_name != 'pull_request' || env.GIT_DIFF
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version-file: contracts/package.json
 
       - name: Run markdownlint
+        if: github.event_name != 'pull_request' || env.GIT_DIFF
         uses: DavidAnson/markdownlint-cli2-action@v16
         with:
           globs: "**/*.md"
