@@ -7,7 +7,16 @@ jobs:
   triage:
     runs-on: ubuntu-latest
     permissions:
+<<<<<<< HEAD
       pull-requests: write # For reading the PR and adding the label    
+=======
+      contents: read
+<<<<<<< HEAD
+      pull-requests: write
+=======
+      pull-requests: write # For reading the PR and adding the label    
+>>>>>>> 0f3101c (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
+>>>>>>> f7d0524 (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
     steps:
       - uses: actions/labeler@v5
         with:
