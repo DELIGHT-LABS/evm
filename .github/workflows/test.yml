@@ -75,6 +75,7 @@ jobs:
           make test-scripts
         if: env.GIT_DIFF
 
+<<<<<<< HEAD
   test-fuzz:
     runs-on: depot-ubuntu-24.04-4
     steps:
@@ -96,3 +97,5 @@ jobs:
         run: |
           make test-fuzz
         if: env.GIT_DIFF
+=======
+>>>>>>> 08feec0 (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
