@@ -20,6 +20,10 @@ jobs:
       - uses: technote-space/get-diff-action@v6.1.2
         with:
           PATTERNS: |
+<<<<<<< HEAD
+=======
+            .github/workflows/solidity-test.yml
+>>>>>>> 08feec0 (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
             **/**.sol
             **/**.go
             go.mod
