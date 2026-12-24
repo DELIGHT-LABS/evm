@@ -10,8 +10,6 @@ on:
       - "release/v0.*.x-delight"
       - "release/v0.*.x-xpla"
       - "release/v0.*.x-maroo"
-<<<<<<< HEAD
-=======
     paths:
       - ".github/workflows/**"
       - ".github/scripts/**"
@@ -27,7 +25,6 @@ on:
       - "contracts/hardhat.config.js"
       - "Makefile"
       - ".gitmodules"
->>>>>>> 08feec0 (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
   merge_group:
   push:
     branches:
@@ -109,6 +106,9 @@ jobs:
       - name: Test root module
         run: make test-unit PACKAGES_UNIT=./...
 
+      - name: Run v0.6 precisebank fuzz tests
+        run: make test-fuzz
+
   discover:
     name: Discover evmd shards
     runs-on: ubuntu-24.04
@@ -145,61 +145,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 4
-<<<<<<< HEAD
-      matrix:
-        include:
-          - suite: core
-            packages: >-
-              .
-              ./cmd/...
-              ./testutil
-              ./tests/ledger/...
-              ./tests/network
-            args: ""
-          - suite: ibc
-            packages: ./tests/ibc
-            args: ""
-          - suite: integration-vm
-            packages: ./tests/integration
-            args: >-
-              -v
-              -run='^(TestKeeperTestSuite|TestNestedEVMExtensionCallSuite|TestGenesisTestSuite|TestVmAnteTestSuite|TestIterateContracts)'
-          - suite: integration-erc20
-            packages: ./tests/integration
-            args: >-
-              -v
-              -run='^(TestERC20GenesisTestSuite|TestERC20KeeperTestSuite|TestERC20PrecompileIntegrationTestSuite)'
-          - suite: integration-ibc
-            packages: ./tests/integration
-            args: >-
-              -v
-              -run='^(TestIBCKeeperTestSuite|TestIBCCallback)'
-          - suite: integration-other
-            packages: ./tests/integration
-            args: >-
-              -v
-              -run='^(TestBackend|TestEIP712TestSuite|TestKVIndexer|TestLedgerTestSuite|TestFeeMarketKeeperTestSuite|TestPreciseBankGenesis|TestPreciseBankKeeper)'
-          - suite: integration-ante
-            packages: ./tests/integration/ante
-            args: ""
-          - suite: integration-balance-handler
-            packages: ./tests/integration/balance_handler
-            args: ""
-          - suite: integration-eip7702
-            packages: ./tests/integration/eip7702
-            args: ""
-          - suite: integration-eips
-            packages: ./tests/integration/eips
-            args: ""
-          - suite: integration-mempool
-            packages: ./tests/integration/mempool
-            args: ""
-          - suite: precompiles
-            packages: ./tests/integration/precompiles/...
-            args: ""
-=======
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
->>>>>>> 08feec0 (ci: add dynamic evmd sharding, upstream parity check, and align workflows (#90))
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

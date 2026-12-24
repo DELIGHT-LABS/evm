@@ -2,7 +2,7 @@
 """Verify parity invariants between upstream cosmos/evm and DELIGHT CI.
 
 Checks durable invariants using Python stdlib only:
-  1. Every paired upstream workflow and DELIGHT workflow must exist.
+  1. Require paired workflows, with a local build baseline for v0.6 (no upstream build.yml).
   2. DELIGHT workflows must avoid `depot-*` runners and cover every
      `make <target>` invoked by the paired upstream workflow.
   3. Upstream trigger events and PR activity types, branch mappings (main -> main-{delight,xpla,maroo},
@@ -862,14 +862,17 @@ def check_parity(repo_root: Path) -> list[str]:
         upstream_path = wf_dir / upstream_name
         delight_path = wf_dir / delight_name
 
-        if not upstream_path.is_file():
-            errors.append(f"missing upstream workflow: {upstream_path.relative_to(repo_root)}")
         if not delight_path.is_file():
             errors.append(f"missing DELIGHT workflow: {delight_path.relative_to(repo_root)}")
-        if not upstream_path.is_file() or not delight_path.is_file():
             continue
-
-        upstream_text = upstream_path.read_text(encoding="utf-8")
+        if upstream_path.is_file():
+            upstream_text = upstream_path.read_text(encoding="utf-8")
+        elif upstream_name == "build.yml":
+            # v0.6 ships only delight-build.yml. Keep checking dispatch and unrestricted pushes.
+            upstream_text = "on:\n  workflow_dispatch:\n  push:\n    branches: [main, release/**]\n"
+        else:
+            errors.append(f"missing upstream workflow: {upstream_path.relative_to(repo_root)}")
+            continue
         delight_text = delight_path.read_text(encoding="utf-8")
 
         if has_depot_runner_reference(delight_text):
@@ -923,7 +926,7 @@ def check_parity(repo_root: Path) -> list[str]:
                 errors.append(
                     f"{delight_name} build job must run `go build` targeting `./cmd/evmd` in `evmd` for the matrix"
                 )
-            up_arches = extract_goarch_values(upstream_text)
+            up_arches = extract_goarch_values(upstream_text) | {"amd64", "arm64"}
             matrix = re.search(r"^      matrix:\n        include:\n((?:          .*(?:\n|$))+)", build, re.M)
             dl_arches = extract_goarch_values(matrix.group(1)) if matrix else set()
             missing_arches = sorted(up_arches - dl_arches)
@@ -944,6 +947,8 @@ def check_parity(repo_root: Path) -> list[str]:
                 f"delight-test.yml unit job requires an unconditional standalone `{UNIT_COMMAND}` step "
                 "with the default shell, working directory and failure handling"
             )
+        if not has_required_commands(jobs.get("unit", ""), ["make test-fuzz"]):
+            errors.append("delight-test.yml unit job must run make test-fuzz unconditionally and propagate failures")
         build_steps = required_run_steps(jobs.get("discover", ""), directory="evmd")
         if not any(extract_run_commands(step) == [EVMD_BUILD_COMMAND] for step in build_steps):
             errors.append(

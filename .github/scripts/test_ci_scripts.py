@@ -270,7 +270,7 @@ class TestCIScripts(unittest.TestCase):
             wf = root / ".github" / "workflows"
             wf.mkdir(parents=True)
 
-            # Intentionally omit build.yml to verify missing upstream workflow fails.
+            # v0.6 has no upstream build.yml. The DELIGHT build must still run.
             (wf / "delight-build.yml").write_text("on:\n  push:\n    branches:\n      - main-delight\n", encoding="utf-8")
 
             (wf / "lint.yml").write_text(
@@ -323,7 +323,7 @@ class TestCIScripts(unittest.TestCase):
 
             joined = "\n".join(parity.check_parity(root))
             for expected in (
-                "missing upstream workflow: .github/workflows/build.yml",
+                "delight-build.yml build job must run",
                 "depot-* runner",
                 "missing upstream trigger event `merge_group`",
                 "`on.pull_request.branches` is missing `main-delight`",
@@ -686,6 +686,24 @@ class TestCIScripts(unittest.TestCase):
                 errors = parity.check_parity(root)
                 target.write_text(original, encoding="utf-8")
                 self.assertTrue(any(f"{job} job" in e for e in errors), errors)
+
+    def test_v06_build_baseline_and_fuzz(self) -> None:
+        root = self._workflow_copy()
+        wf = root / ".github/workflows"
+        (wf / "build.yml").unlink(missing_ok=True)
+        self.assertEqual(parity.check_parity(root), [])
+        for name, old, replacement, expected in (
+            ("delight-build.yml", "goarch: arm64", "goarch: amd64", "missing upstream build goarch"),
+            ("delight-test.yml", "run: make test-fuzz", "run: make test-fuzz || true", "unit job must run make test-fuzz"),
+        ):
+            with self.subTest(name=name):
+                target = wf / name
+                original = target.read_text(encoding="utf-8")
+                target.write_text(original.replace(old, replacement), encoding="utf-8")
+                self.assertIn(expected, "\n".join(parity.check_parity(root)))
+                target.write_text(original, encoding="utf-8")
+        (wf / "lint.yml").unlink()
+        self.assertIn("missing upstream workflow: .github/workflows/lint.yml", parity.check_parity(root))
 
     def test_parity_requires_unconditional_unit_step(self) -> None:
         root = self._workflow_copy()
