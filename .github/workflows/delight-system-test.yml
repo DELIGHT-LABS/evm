@@ -14,6 +14,8 @@ on:
       - ".github/workflows/delight-system-test.yml"
       - "**/*.go"
       - "**/*.sol"
+      - "**/*.toml"
+      - "**/*.json"
       - "go.mod"
       - "go.sum"
       - "evmd/go.mod"
@@ -21,6 +23,7 @@ on:
       - "tests/systemtests/**"
       - "scripts/**"
       - "Makefile"
+      - ".gitmodules"
   merge_group:
   push:
     branches:
@@ -34,6 +37,8 @@ on:
       - ".github/workflows/delight-system-test.yml"
       - "**/*.go"
       - "**/*.sol"
+      - "**/*.toml"
+      - "**/*.json"
       - "go.mod"
       - "go.sum"
       - "evmd/go.mod"
@@ -41,6 +46,7 @@ on:
       - "tests/systemtests/**"
       - "scripts/**"
       - "Makefile"
+      - ".gitmodules"
 
 concurrency:
   group: delight-system-test-${{ github.ref }}
@@ -77,7 +83,38 @@ jobs:
           version: stable
 
       - name: Checkout system-test contracts dependency
-        run: git submodule update --init -- tests/systemtests/Counter/lib/forge-std
+        shell: bash
+        run: |
+          if git config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null | grep -q 'tests/systemtests/Counter/lib/forge-std'; then
+            git submodule update --init -- tests/systemtests/Counter/lib/forge-std
+          fi
+
+      - name: Verify required upgrade tags
+        shell: bash
+        run: |
+          required_tags="$(python3 -c '
+          import re, pathlib
+          mk = pathlib.Path("Makefile").read_text(encoding="utf-8")
+          vars_map = dict(re.findall(r"^([A-Z0-9_]+)\s*(?::?:|\?)?=\s*(\S+)", mk, re.M))
+          tags = []
+          for m in re.finditer(r"^\s*git checkout\s+(\S+)", mk, re.M):
+              ref = m.group(1)
+              if ref == "-":
+                  continue
+              var_m = re.fullmatch(r"\$\(([A-Z0-9_]+)\)", ref)
+              if var_m and var_m.group(1) in vars_map:
+                  ref = vars_map[var_m.group(1)]
+              if ref.startswith("v") and ref not in tags:
+                  tags.append(ref)
+          print("\n".join(tags))
+          ')"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            if ! git rev-parse --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "Missing required upgrade tag '${tag}' in repository. Push upstream tag '${tag}' to origin before running system tests."
+              exit 1
+            fi
+          done <<< "$required_tags"
 
       - name: Run system tests
         run: make test-system
