@@ -1,0 +1,232 @@
+name: DELIGHT / Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main-delight
+      - main-xpla
+      - main-maroo
+      - "release/v0.*.x-delight"
+      - "release/v0.*.x-xpla"
+      - "release/v0.*.x-maroo"
+    paths:
+      - ".github/workflows/**"
+      - ".github/scripts/**"
+      - "**/*.go"
+      - "**/*.sol"
+      - "**/*.toml"
+      - "**/*.json"
+      - "go.mod"
+      - "go.sum"
+      - "evmd/go.mod"
+      - "evmd/go.sum"
+      - "scripts/**"
+      - "contracts/hardhat.config.js"
+      - "Makefile"
+      - ".gitmodules"
+  merge_group:
+  push:
+    branches:
+      - main-delight
+      - main-xpla
+      - main-maroo
+      - "release/v0.*.x-delight"
+      - "release/v0.*.x-xpla"
+      - "release/v0.*.x-maroo"
+    paths:
+      - ".github/workflows/**"
+      - ".github/scripts/**"
+      - "**/*.go"
+      - "**/*.sol"
+      - "**/*.toml"
+      - "**/*.json"
+      - "go.mod"
+      - "go.sum"
+      - "evmd/go.mod"
+      - "evmd/go.sum"
+      - "scripts/**"
+      - "contracts/hardhat.config.js"
+      - "Makefile"
+      - ".gitmodules"
+
+concurrency:
+  group: delight-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci-parity:
+    name: CI Parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check upstream CI parity
+        run: python3 .github/scripts/check_upstream_ci_parity.py
+
+      - name: Test CI scripts
+        run: python3 -m unittest discover -v -s .github/scripts
+
+      - name: Lint DELIGHT workflows with actionlint
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          mkdir -p /tmp/actionlint-bin
+          archive="/tmp/actionlint-bin/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "$archive"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C /tmp/actionlint-bin actionlint
+          /tmp/actionlint-bin/actionlint -color .github/workflows/delight-*.yml
+
+  unit:
+    name: Unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Test root module
+        run: make test-unit PACKAGES_UNIT=./...
+
+  discover:
+    name: Discover evmd shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            evmd/go.sum
+
+      - name: Verify all evmd packages compile
+        working-directory: evmd
+        run: go build -race -tags=test -mod=readonly ./...
+
+      - name: Discover evmd test shards
+        id: shards
+        run: python3 .github/scripts/discover_evmd_shards.py --github-output "$GITHUB_OUTPUT"
+
+  evmd:
+    name: evmd / ${{ matrix.suite }}
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            evmd/go.sum
+
+      - name: Test evmd module
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+          PACKAGES_EVMD: ${{ matrix.packages }}
+          EXTRA_ARGS: ${{ matrix.args }}
+        run: |
+          set -o pipefail
+          EXTRA_ARGS_MAKE="${EXTRA_ARGS//\$/\$\$}"
+          make test-evmd \
+            PACKAGES_EVMD="$PACKAGES_EVMD" \
+            EXTRA_ARGS="$EXTRA_ARGS_MAKE" 2>&1 | tee evmd_test_output.log
+          if grep -q "testing: warning: no tests to run" evmd_test_output.log; then
+            echo "Shard ${SUITE} matched zero tests; failing to prevent silent skip."
+            exit 1
+          fi
+
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      - name: Test scripts
+        run: make test-scripts
+
+  all-tests:
+    name: All Tests
+    needs:
+      - ci-parity
+      - unit
+      - discover
+      - evmd
+      - scripts
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all test jobs succeeded
+        shell: bash
+        env:
+          CI_PARITY_RESULT: ${{ needs.ci-parity.result }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+          DISCOVER_RESULT: ${{ needs.discover.result }}
+          EVMD_RESULT: ${{ needs.evmd.result }}
+          SCRIPTS_RESULT: ${{ needs.scripts.result }}
+        run: |
+          for pair in \
+            "ci-parity:${CI_PARITY_RESULT}" \
+            "unit:${UNIT_RESULT}" \
+            "discover:${DISCOVER_RESULT}" \
+            "evmd:${EVMD_RESULT}" \
+            "scripts:${SCRIPTS_RESULT}"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "${name}: ${result}"
+            if [ "$result" != "success" ]; then
+              echo "Required job '${name}' did not succeed (result=${result})."
+              exit 1
+            fi
+          done
