@@ -188,7 +188,7 @@ func (suite *StateDBTestSuite) TestBalance() {
 }
 
 func (suite *StateDBTestSuite) TestSubBalanceUnderflowPanics() {
-	db := statedb.New(sdk.Context{}.WithEventManager(sdk.NewEventManager()), mocks.NewEVMKeeper(), emptyTxConfig)
+	db := statedb.New(newTestCtx(), mocks.NewEVMKeeper(), emptyTxConfig)
 	db.AddBalance(address, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 
 	expectedPanic := fmt.Sprintf("state balance underflow for %s: have=%s sub=%s", address.Hex(), "1", "2")
