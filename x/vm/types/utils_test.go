@@ -147,10 +147,12 @@ func TestDecodeTxResponse(t *testing.T) {
 	}
 }
 
+const ethermintTxResponseTypeURL = "/ethermint.evm.v1.MsgEthereumTxResponse"
+
 func createTxResponseData(t *testing.T, key string) ([]byte, []*evmtypes.MsgEthereumTxResponse) {
 	t.Helper()
 	switch key {
-	case "multiple":
+	case "multiple", "mixed-evm":
 		// 1st response
 		data1 := &evmtypes.MsgEthereumTxResponse{
 			Hash: common.BytesToHash([]byte("hash1")).String(),
@@ -168,19 +170,32 @@ func createTxResponseData(t *testing.T, key string) ([]byte, []*evmtypes.MsgEthe
 		txData := &sdk.TxMsgData{
 			MsgResponses: []*codectypes.Any{anyData1, anyData2},
 		}
-		txDataBz, _ := proto.Marshal(txData)
+		if key == "mixed-evm" {
+			anyData1.TypeUrl = ethermintTxResponseTypeURL
+			bankData := &codectypes.Any{
+				TypeUrl: "/cosmos.bank.v1beta1.MsgSendResponse",
+				Value:   []byte{0xff},
+			}
+			txData.MsgResponses = []*codectypes.Any{anyData1, bankData, anyData2}
+		}
+		txDataBz, err := proto.Marshal(txData)
+		require.NoError(t, err)
 		return txDataBz, []*evmtypes.MsgEthereumTxResponse{data1, data2}
-	case "single":
+	case "single", "ethermint":
 		data := &evmtypes.MsgEthereumTxResponse{
 			Hash: common.BytesToHash([]byte("hash")).String(),
 			Logs: []*evmtypes.Log{createLog(t, testAddress, []string{testTopic}, 0, 0)},
 			Ret:  []byte{0x5, 0x8},
 		}
 		anyData := codectypes.UnsafePackAny(data)
+		if key == "ethermint" {
+			anyData.TypeUrl = ethermintTxResponseTypeURL
+		}
 		txData := &sdk.TxMsgData{
 			MsgResponses: []*codectypes.Any{anyData},
 		}
-		txDataBz, _ := proto.Marshal(txData)
+		txDataBz, err := proto.Marshal(txData)
+		require.NoError(t, err)
 		return txDataBz, []*evmtypes.MsgEthereumTxResponse{data}
 	case "empty":
 		txData := &sdk.TxMsgData{
@@ -207,6 +222,15 @@ func createTxResponseData(t *testing.T, key string) ([]byte, []*evmtypes.MsgEthe
 		return txDataBz, []*evmtypes.MsgEthereumTxResponse{evmData}
 	case "invalid":
 		return []byte("invalid protobuf data"), nil
+	case "invalid-evm", "invalid-ethermint":
+		response := codectypes.UnsafePackAny(&evmtypes.MsgEthereumTxResponse{Ret: []byte{0x1}})
+		invalid := &codectypes.Any{TypeUrl: response.TypeUrl, Value: []byte{0xff}}
+		if key == "invalid-ethermint" {
+			invalid.TypeUrl = ethermintTxResponseTypeURL
+		}
+		txDataBz, err := proto.Marshal(&sdk.TxMsgData{MsgResponses: []*codectypes.Any{response, invalid}})
+		require.NoError(t, err)
+		return txDataBz, nil
 	case "nil":
 		return nil, nil
 	default:
@@ -251,6 +275,28 @@ func TestDecodeTxResponses(t *testing.T) {
 			expectNil:    false,
 		},
 		{
+			name:         "legacy Ethermint response",
+			txDataKey:    "ethermint",
+			expectLength: 1,
+		},
+		{
+			name:         "mixed Ethermint and Cosmos EVM responses",
+			txDataKey:    "mixed-evm",
+			expectLength: 2,
+		},
+		{
+			name:        "invalid Cosmos EVM response payload",
+			txDataKey:   "invalid-evm",
+			expectError: true,
+			expectNil:   true,
+		},
+		{
+			name:        "invalid Ethermint response payload",
+			txDataKey:   "invalid-ethermint",
+			expectError: true,
+			expectNil:   true,
+		},
+		{
 			name:         "invalid protobuf data",
 			txDataKey:    "invalid",
 			expectError:  true,
@@ -268,7 +314,7 @@ func TestDecodeTxResponses(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			txDataBz, _ := createTxResponseData(t, tc.txDataKey)
+			txDataBz, expected := createTxResponseData(t, tc.txDataKey)
 			results, err := evmtypes.DecodeTxResponses(txDataBz)
 
 			if tc.expectError {
@@ -283,25 +329,7 @@ func TestDecodeTxResponses(t *testing.T) {
 				require.NotNil(t, results)
 				require.Len(t, results, tc.expectLength)
 
-				// Verify specific content for known test cases
-				if tc.name == "multiple tx responses" {
-					require.Equal(t, common.BytesToHash([]byte("hash1")).String(), results[0].Hash)
-					require.Equal(t, common.BytesToHash([]byte("hash2")).String(), results[1].Hash)
-					require.Equal(t, []byte{0x1}, results[0].Ret)
-					require.Equal(t, []byte{0x2}, results[1].Ret)
-				}
-
-				if tc.name == "single tx response" {
-					require.Equal(t, common.BytesToHash([]byte("hash")).String(), results[0].Hash)
-					require.Equal(t, []byte{0x5, 0x8}, results[0].Ret)
-					require.Len(t, results[0].Logs, 1)
-					require.Equal(t, []byte(testData), results[0].Logs[0].Data)
-				}
-
-				if tc.name == "mixed response types" {
-					require.Equal(t, common.BytesToHash([]byte("evm_hash")).String(), results[0].Hash)
-					require.Equal(t, []byte{0x99}, results[0].Ret)
-				}
+				require.Equal(t, expected, results)
 			}
 		})
 	}
@@ -509,6 +537,16 @@ func TestDecodeTxLogs(t *testing.T) {
 			blockNum:  56,
 		},
 		{
+			name:      "legacy Ethermint response",
+			txDataKey: "ethermint",
+			blockNum:  17,
+		},
+		{
+			name:      "mixed Ethermint and Cosmos EVM responses",
+			txDataKey: "mixed-evm",
+			blockNum:  19,
+		},
+		{
 			name:        "invalid protobuf data",
 			txDataKey:   "invalid",
 			blockNum:    78,
@@ -538,10 +576,9 @@ func TestDecodeTxLogs(t *testing.T) {
 						expLogs = append(expLogs, ethLog)
 					}
 				}
-				require.Equal(t, len(logsOut), len(expLogs))
+				require.Len(t, logsOut, len(expLogs))
 				for i := range logsOut {
-					require.Equal(t, expLogs[i].Address, logsOut[i].Address)
-					require.Equal(t, expLogs[i].BlockNumber, logsOut[i].BlockNumber)
+					require.Equal(t, expLogs[i], logsOut[i])
 				}
 			}
 		})
