@@ -17,12 +17,11 @@ import (
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-<<<<<<< HEAD
-	"github.com/cosmos/evm/server"
-=======
 	rpctypes "github.com/cosmos/evm/rpc/types"
->>>>>>> 8dd7f7b (feat: support state overrides in debug_traceCall (#16))
+	"github.com/cosmos/evm/server"
 	"github.com/cosmos/evm/server/config"
 	testconstants "github.com/cosmos/evm/testutil/constants"
 	"github.com/cosmos/evm/testutil/integration/evm/factory"
@@ -1728,21 +1727,14 @@ func (s *KeeperTestSuite) TestTraceCall() {
 	)
 
 	testCases := []struct {
-<<<<<<< HEAD
-		msg            string
-		getCallArgs    func() []byte
-		getTraceConfig func() *types.TraceConfig
-		expPass        bool
-		traceResponse  string
-		errContains    string
-=======
 		msg               string
 		getCallArgs       func() []byte
 		traceCallConfig   *rpctypes.TraceCallConfig
 		expPass           bool
 		traceResponse     string
 		postTraceResponse string
->>>>>>> 8dd7f7b (feat: support state overrides in debug_traceCall (#16))
+		errCode           codes.Code
+		errContains       string
 	}{
 		{
 			msg: "default trace with contract call",
@@ -1856,11 +1848,13 @@ func (s *KeeperTestSuite) TestTraceCall() {
 			getCallArgs: func() []byte {
 				return nil
 			},
-			getTraceConfig: func() *types.TraceConfig {
-				return &types.TraceConfig{
-					Tracer:           "muxTracer",
-					TracerJsonConfig: `{"callTracer": {}}`,
-				}
+			traceCallConfig: &rpctypes.TraceCallConfig{
+				TraceConfig: rpctypes.TraceConfig{
+					TraceConfig: types.TraceConfig{
+						Tracer:           "muxTracer",
+						TracerJsonConfig: `{"callTracer": {}}`,
+					},
+				},
 			},
 			expPass:       true,
 			traceResponse: "\"callTracer\":",
@@ -1870,11 +1864,13 @@ func (s *KeeperTestSuite) TestTraceCall() {
 			getCallArgs: func() []byte {
 				return nil
 			},
-			getTraceConfig: func() *types.TraceConfig {
-				return &types.TraceConfig{
-					Tracer:           "muxTracer",
-					TracerJsonConfig: `{"callTracer": {}, "(function(){throw new Error('` + jsTracerEvaluatedMarker + `')})()": {}}`,
-				}
+			traceCallConfig: &rpctypes.TraceCallConfig{
+				TraceConfig: rpctypes.TraceConfig{
+					TraceConfig: types.TraceConfig{
+						Tracer:           "muxTracer",
+						TracerJsonConfig: `{"callTracer": {}, "(function(){throw new Error('` + jsTracerEvaluatedMarker + `')})()": {}}`,
+					},
+				},
 			},
 			expPass:     false,
 			errContains: "custom JavaScript tracer code is not allowed",
@@ -1884,11 +1880,13 @@ func (s *KeeperTestSuite) TestTraceCall() {
 			getCallArgs: func() []byte {
 				return nil
 			},
-			getTraceConfig: func() *types.TraceConfig {
-				return &types.TraceConfig{
-					Tracer:           "muxTracer",
-					TracerJsonConfig: `{"muxTracer": {"(function(){throw new Error('` + jsTracerEvaluatedMarker + `')})()": {}}}`,
-				}
+			traceCallConfig: &rpctypes.TraceCallConfig{
+				TraceConfig: rpctypes.TraceConfig{
+					TraceConfig: types.TraceConfig{
+						Tracer:           "muxTracer",
+						TracerJsonConfig: `{"muxTracer": {"(function(){throw new Error('` + jsTracerEvaluatedMarker + `')})()": {}}}`,
+					},
+				},
 			},
 			expPass:     false,
 			errContains: "custom JavaScript tracer code is not allowed",
@@ -2014,7 +2012,9 @@ func (s *KeeperTestSuite) TestTraceCall() {
 				},
 				StateOverrides: []byte(fmt.Sprintf(`{"%s":{"code":`, contractAddr.Hex())),
 			},
-			expPass: false,
+			expPass:     false,
+			errCode:     codes.InvalidArgument,
+			errContains: "invalid state overrides format",
 		},
 	}
 
@@ -2060,20 +2060,17 @@ func (s *KeeperTestSuite) TestTraceCall() {
 			// Build trace request
 			ctx := s.Network.GetContext()
 
-			traceCallConfig := tc.traceCallConfig
-			if traceCallConfig == nil {
-				traceCallConfig = &rpctypes.TraceCallConfig{}
-			}
-
 			traceReq := &types.QueryTraceCallRequest{
 				Args:            argsBytes,
-				TraceConfig:     &traceCallConfig.TraceConfig.TraceConfig,
 				BlockNumber:     currentBlock,
 				BlockTime:       ctx.BlockTime(),
 				BlockHash:       common.BytesToHash(ctx.HeaderHash()).Hex(),
 				ProposerAddress: sdk.ConsAddress(ctx.BlockHeader().ProposerAddress),
 				ChainId:         s.Network.GetEIP155ChainID().Int64(),
-				Overrides:       traceCallConfig.StateOverrides,
+			}
+			if tc.traceCallConfig != nil {
+				traceReq.TraceConfig = &tc.traceCallConfig.TraceConfig.TraceConfig
+				traceReq.Overrides = tc.traceCallConfig.StateOverrides
 			}
 
 			// Execute trace call
@@ -2096,7 +2093,7 @@ func (s *KeeperTestSuite) TestTraceCall() {
 				}
 
 				// For non-custom tracers, verify the result structure
-				if traceCallConfig.Tracer == "" {
+				if traceReq.GetTraceConfig().GetTracer() == "" {
 					var result ethlogger.ExecutionResult
 					s.Require().NoError(json.Unmarshal(res.Data, &result))
 					s.Require().NotNil(result.Gas)
@@ -2105,6 +2102,9 @@ func (s *KeeperTestSuite) TestTraceCall() {
 				s.Require().Error(err)
 				// A JavaScript tracer constructor must never be evaluated.
 				s.Require().NotContains(err.Error(), jsTracerEvaluatedMarker)
+				if tc.errCode != codes.OK {
+					s.Require().Equal(tc.errCode, status.Code(err))
+				}
 				if tc.errContains != "" {
 					s.Require().Contains(err.Error(), tc.errContains)
 				}
