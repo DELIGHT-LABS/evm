@@ -208,16 +208,23 @@ func (s *StateDB) Finalise(deleteEmptyObjects bool) {
 
 // New creates a new state from a given trie.
 func New(ctx sdk.Context, keeper Keeper, txConfig TxConfig) *StateDB {
+	return newStateDB(ctx, keeper, txConfig, false)
+}
+
+func newStateDB(ctx sdk.Context, keeper Keeper, txConfig TxConfig, isolatedScope bool) *StateDB {
 	// A StateDB created from the context of another StateDB (e.g. by a
 	// precompile call) shares its precompile call counter, so the limit
 	// applies to a top-level StateDB and every StateDB nested in its precompile
-	// calls. A context that carries no scope starts a new top-level counter.
-	scope := new(precompileCallScope)
+	// calls. A context that carries no scope, or an isolated discard-only
+	// branch, starts a new top-level counter.
+	scope := &precompileCallScope{isolated: isolatedScope}
 	nested := false
 	if ctx.Context() != nil {
-		if parent, ok := ctx.Value(precompileCallScopeKey{}).(*precompileCallScope); ok {
-			nested = true
-			scope = parent
+		if !isolatedScope {
+			if parent, ok := ctx.Value(precompileCallScopeKey{}).(*precompileCallScope); ok && parent != nil {
+				nested = true
+				scope = parent
+			}
 		}
 		ctx = ctx.WithValue(precompileCallScopeKey{}, scope)
 	}
