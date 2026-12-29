@@ -31,7 +31,18 @@ func WithEVMViewState(ctx sdk.Context, live *statedb.StateDB) sdk.Context {
 	return ctx.WithValue(evmViewStateKey{}, live)
 }
 
-func evmViewStateFromContext(ctx sdk.Context) *statedb.StateDB {
+// EVMViewStateFromContext returns the live state bound by [WithEVMViewState],
+// or nil if unset. Callers may inspect surviving logs via Logs or LogsByAddress.
+// The returned state is read-only. Callers must not mutate it or retain it
+// beyond the enclosing synchronous callback.
+//
+// For isolated EVM view execution, use [Keeper.CallEVMViewWithData].
+// [statedb.NewBranch] preserves the supplied context's EVM view state binding
+// and tracer manager.
+func EVMViewStateFromContext(ctx sdk.Context) *statedb.StateDB {
+	if ctx.Context() == nil {
+		return nil
+	}
 	live, _ := ctx.Value(evmViewStateKey{}).(*statedb.StateDB)
 	return live
 }
