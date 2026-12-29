@@ -159,7 +159,7 @@ func (k *Keeper) CallEVMViewWithData(ctx sdk.Context, from common.Address, contr
 	limit := calculateCallGasLimit(remainingGas, gasCap)
 
 	execCtx := vmtracer.WithoutManager(buildTraceCtx(ctx, remainingGas))
-	live := evmViewStateFromContext(execCtx)
+	live := EVMViewStateFromContext(execCtx)
 	if live != nil {
 		// Consume the binding: a new execution must not inherit the outer
 		// observer's state as the source of its own nested view calls.
