@@ -676,3 +676,129 @@ func TestAddBalanceOverflow(t *testing.T) {
 	db.AddBalance(address, uint256.NewInt(23), tracing.BalanceChangeUnspecified)
 	require.Equal(t, uint256.NewInt(123), db.GetBalance(address))
 }
+
+// strictDeleteKeeper enforces IsContract on DeleteAccount while supporting
+// DeleteNewContract for same-tx constructor self-destructs without runtime code.
+type strictDeleteKeeper struct {
+	*mocks.EVMKeeper
+	deleteAccountCalls     []common.Address
+	deleteNewContractCalls []common.Address
+}
+
+func (k *strictDeleteKeeper) DeleteAccount(ctx sdk.Context, addr common.Address) error {
+	k.deleteAccountCalls = append(k.deleteAccountCalls, addr)
+	acct := k.GetAccount(ctx, addr)
+	if acct == nil {
+		return nil
+	}
+	code := k.GetCode(ctx, common.BytesToHash(acct.CodeHash))
+	_, delegated := ethtypes.ParseDelegation(code)
+	if len(code) == 0 || delegated {
+		return fmt.Errorf("only smart contracts can be self-destructed")
+	}
+	return k.EVMKeeper.DeleteAccount(ctx, addr)
+}
+
+func (k *strictDeleteKeeper) DeleteNewContract(ctx sdk.Context, addr common.Address) error {
+	k.deleteNewContractCalls = append(k.deleteNewContractCalls, addr)
+	return k.EVMKeeper.DeleteNewContract(ctx, addr)
+}
+
+func TestCommitSelfDestructDispatchesDeleteNewContractForConstructor(t *testing.T) {
+	t.Run("same-tx constructor self-destruct with pre-existing account uses DeleteNewContract", func(t *testing.T) {
+		keeper := &strictDeleteKeeper{EVMKeeper: mocks.NewEVMKeeper()}
+		ctx := newTestCtx()
+
+		// Seed an existing account with balance and no runtime code (e.g. native deposit).
+		require.NoError(t, keeper.SetAccount(ctx, address, statedb.Account{
+			Balance:  uint256.NewInt(500),
+			CodeHash: mocks.EmptyCodeHash,
+		}))
+
+		db := statedb.New(ctx, keeper, emptyTxConfig)
+		db.CreateContract(address)
+		db.SetNonce(address, 1, tracing.NonceChangeNewContract)
+		db.SelfDestruct(address)
+
+		require.NoError(t, db.Commit())
+		require.Equal(t, []common.Address{address}, keeper.deleteNewContractCalls)
+		require.Empty(t, keeper.deleteAccountCalls)
+		require.Nil(t, keeper.GetAccount(ctx, address))
+	})
+
+	t.Run("same-tx contract with dirty runtime code still uses DeleteAccount", func(t *testing.T) {
+		keeper := &strictDeleteKeeper{EVMKeeper: mocks.NewEVMKeeper()}
+		ctx := newTestCtx()
+
+		db := statedb.New(ctx, keeper, emptyTxConfig)
+		db.CreateAccount(address)
+		db.CreateContract(address)
+		db.SetCode(address, []byte{0x60, 0x00, 0xff}, tracing.CodeChangeContractCreation)
+		db.SelfDestruct(address)
+
+		require.NoError(t, db.Commit())
+		require.Equal(t, []common.Address{address}, keeper.deleteAccountCalls)
+		require.Empty(t, keeper.deleteNewContractCalls)
+		require.Nil(t, keeper.GetAccount(ctx, address))
+	})
+
+	t.Run("same-tx EIP-7702 delegation still dispatches DeleteAccount and fails", func(t *testing.T) {
+		keeper := &strictDeleteKeeper{EVMKeeper: mocks.NewEVMKeeper()}
+		ctx := newTestCtx()
+
+		db := statedb.New(ctx, keeper, emptyTxConfig)
+		db.CreateAccount(address)
+		db.CreateContract(address)
+		db.SetCode(address, ethtypes.AddressToDelegation(address2), tracing.CodeChangeAuthorization)
+		db.SelfDestruct(address)
+
+		err := db.Commit()
+		require.Error(t, err)
+		require.ErrorContains(t, err, "only smart contracts can be self-destructed")
+		require.Equal(t, []common.Address{address}, keeper.deleteAccountCalls)
+		require.Empty(t, keeper.deleteNewContractCalls)
+	})
+
+	t.Run("ordinary EOA self-destruct without CreateContract still uses DeleteAccount and fails", func(t *testing.T) {
+		keeper := &strictDeleteKeeper{EVMKeeper: mocks.NewEVMKeeper()}
+		ctx := newTestCtx()
+
+		require.NoError(t, keeper.SetAccount(ctx, address, statedb.Account{
+			Balance:  uint256.NewInt(500),
+			CodeHash: mocks.EmptyCodeHash,
+		}))
+
+		db := statedb.New(ctx, keeper, emptyTxConfig)
+		db.SelfDestruct(address)
+
+		err := db.Commit()
+		require.Error(t, err)
+		require.ErrorContains(t, err, "only smart contracts can be self-destructed")
+		require.Equal(t, []common.Address{address}, keeper.deleteAccountCalls)
+		require.Empty(t, keeper.deleteNewContractCalls)
+		require.NotNil(t, keeper.GetAccount(ctx, address))
+	})
+
+	t.Run("reverted CreateContract does not dispatch DeleteNewContract", func(t *testing.T) {
+		keeper := &strictDeleteKeeper{EVMKeeper: mocks.NewEVMKeeper()}
+		ctx := newTestCtx()
+
+		require.NoError(t, keeper.SetAccount(ctx, address, statedb.Account{
+			Balance:  uint256.NewInt(500),
+			CodeHash: mocks.EmptyCodeHash,
+		}))
+
+		db := statedb.New(ctx, keeper, emptyTxConfig)
+		rev := db.Snapshot()
+		db.CreateContract(address)
+		db.SelfDestruct(address)
+		db.RevertToSnapshot(rev)
+
+		require.False(t, db.IsNewContract(address))
+		require.False(t, db.HasSelfDestructed(address))
+		require.NoError(t, db.Commit())
+		require.Empty(t, keeper.deleteNewContractCalls)
+		require.Empty(t, keeper.deleteAccountCalls)
+		require.NotNil(t, keeper.GetAccount(ctx, address))
+	})
+}

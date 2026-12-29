@@ -17,12 +17,15 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
+var errDeleteNewContractBlocked = errors.New("delete new contract blocked")
+
 // atomicTestKeeper routes writes through ctx's real KVStore, unlike the
 // in-memory-map mocks elsewhere in this package, so a write discarded via
 // CacheContext is actually observable as absent.
 type atomicTestKeeper struct {
-	key     *storetypes.KVStoreKey
-	errAddr common.Address
+	key                    *storetypes.KVStoreKey
+	errAddr                common.Address
+	deleteNewContractCalls int
 }
 
 var _ statedb.Keeper = &atomicTestKeeper{}
@@ -48,6 +51,15 @@ func (k *atomicTestKeeper) SetAccount(ctx sdk.Context, addr common.Address, acc 
 func (k *atomicTestKeeper) DeleteAccount(ctx sdk.Context, addr common.Address) error {
 	if addr == k.errAddr {
 		return errors.New("blocked")
+	}
+	k.store(ctx).Delete(addr.Bytes())
+	return nil
+}
+
+func (k *atomicTestKeeper) DeleteNewContract(ctx sdk.Context, addr common.Address) error {
+	k.deleteNewContractCalls++
+	if addr == k.errAddr {
+		return errDeleteNewContractBlocked
 	}
 	k.store(ctx).Delete(addr.Bytes())
 	return nil
@@ -134,5 +146,39 @@ func TestCommitAtomicity(t *testing.T) {
 		require.NoError(t, db.Commit())
 		require.Equal(t, uint256.NewInt(1_000_000), persisted(db, credit).Balance)
 		require.Equal(t, uint256.NewInt(7), persisted(db, precompileAddr).Balance)
+	})
+
+	t.Run("late DeleteNewContract failure discards prior writes", func(t *testing.T) {
+		db := setup("fail_delete_new_contract", blocked)
+		keeper := db.Keeper().(*atomicTestKeeper)
+		db.AddBalance(credit, uint256.NewInt(1_000_000), tracing.BalanceChangeUnspecified)
+		db.CreateAccount(blocked)
+		db.CreateContract(blocked)
+		db.SelfDestruct(blocked)
+		err := db.Commit()
+		require.ErrorIs(t, err, errDeleteNewContractBlocked)
+		require.Equal(t, 1, keeper.deleteNewContractCalls)
+		require.Nil(t, persisted(db, credit))
+	})
+
+	t.Run("late DeleteNewContract failure discards precompile-staged writes and events", func(t *testing.T) {
+		db := setup("fail_delete_new_contract_precompile", blocked)
+		keeper := db.Keeper().(*atomicTestKeeper)
+		stageViaPrecompile(t, db)
+		cacheCtx, err := db.GetCacheContext()
+		require.NoError(t, err)
+		cacheCtx.EventManager().EmitEvent(sdk.NewEvent("staged_precompile_event"))
+
+		db.AddBalance(credit, uint256.NewInt(1_000_000), tracing.BalanceChangeUnspecified)
+		db.CreateAccount(blocked)
+		db.CreateContract(blocked)
+		db.SelfDestruct(blocked)
+
+		err = db.Commit()
+		require.ErrorIs(t, err, errDeleteNewContractBlocked)
+		require.Equal(t, 1, keeper.deleteNewContractCalls)
+		require.Nil(t, persisted(db, credit))
+		require.Nil(t, persisted(db, precompileAddr))
+		require.Empty(t, db.GetContext().EventManager().Events())
 	})
 }

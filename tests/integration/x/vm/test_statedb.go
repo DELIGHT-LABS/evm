@@ -1,8 +1,10 @@
 package vm
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -16,6 +18,7 @@ import (
 
 	bankprecompile "github.com/cosmos/evm/precompiles/bank"
 	"github.com/cosmos/evm/precompiles/bech32"
+	precompilecommon "github.com/cosmos/evm/precompiles/common"
 	testconstants "github.com/cosmos/evm/testutil/constants"
 	"github.com/cosmos/evm/testutil/integration/evm/network"
 	testkeyring "github.com/cosmos/evm/testutil/keyring"
@@ -1639,4 +1642,650 @@ func (s *KeeperTestSuite) TestSelfDestructBurnsLockedBalance() {
 	supplyAfter, gap := s.supplyGap()
 	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
 	s.Require().Equal(supplyBefore.Sub(locked.AmountOf(types.GetEVMCoinExtendedDenom())).String(), supplyAfter.String())
+}
+
+// nativeDepositInPrecompileFlow mirrors Precompile.runNativeAction executing an
+// x/bank transfer to target within an active EVM transaction.
+func (s *KeeperTestSuite) nativeDepositInPrecompileFlow(db *statedb.StateDB, from, to common.Address, amount int64) {
+	s.T().Helper()
+	cacheCtx, err := db.GetCacheContext()
+	s.Require().NoError(err)
+
+	msSnap := db.MultiStoreSnapshot()
+	s.Require().NoError(db.AddPrecompileFn(msSnap))
+	s.Require().NoError(db.FlushToCacheCtx())
+
+	bk := s.Network.App.GetBankKeeper()
+	bh := precompilecommon.NewBalanceHandlerFactory(bk).NewBalanceHandler()
+	bh.BeforeBalanceChange(cacheCtx)
+
+	coins := sdk.NewCoins(sdk.NewCoin(types.GetEVMCoinExtendedDenom(), math.NewInt(amount)))
+	s.Require().NoError(bk.SendCoins(cacheCtx, sdk.AccAddress(from.Bytes()), sdk.AccAddress(to.Bytes()), coins))
+	s.Require().NoError(bh.AfterBalanceChange(cacheCtx, db))
+}
+
+// assertBurnLog directly exercises EmitLogsForBurnAccounts (independent of
+// Amsterdam fork gating in ApplyMessageWithConfig) and checks that it appends
+// one matching EIP-7708 EthBurnLog without duplicating an existing burn log.
+func (s *KeeperTestSuite) assertBurnLog(db *statedb.StateDB, contract common.Address, amount uint64) {
+	s.T().Helper()
+	logsBefore := len(db.Logs())
+	db.EmitLogsForBurnAccounts()
+	logs := db.Logs()
+	s.Require().Len(logs, logsBefore+1)
+
+	expected := ethtypes.EthBurnLog(contract, uint256.NewInt(amount))
+	got := logs[logsBefore]
+	s.Require().Equal(expected.Address, got.Address)
+	s.Require().Equal(expected.Topics, got.Topics)
+	s.Require().Equal(expected.Data, got.Data)
+
+	burnMatches := 0
+	for _, l := range logs {
+		if l.Address == expected.Address && slices.Equal(l.Topics, expected.Topics) && bytes.Equal(l.Data, expected.Data) {
+			burnMatches++
+		}
+	}
+	s.Require().Equal(1, burnMatches)
+}
+
+// TestConstructorSelfDestructWithPostSelfDestructNativeDeposit reproduces the
+// reported bug: a contract self-destructs during its constructor (so no runtime
+// code is stored), then receives a native x/bank deposit in the same tx. Final
+// Commit must delete the contract account, burn the destroyed deposit from
+// supply, and leave no leftover auth account.
+func (s *KeeperTestSuite) TestConstructorSelfDestructWithPostSelfDestructNativeDeposit() {
+	sender := s.Keyring.GetAddr(0)
+	beneficiary := utiltx.GenerateAddress()
+	createValue := uint256.NewInt(400_000)
+	nativeDeposit := int64(250_000)
+
+	supplyBefore, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+	db := s.StateDB()
+	machine := s.newSupplyTestEVM(db)
+
+	// PUSH20 beneficiary SELFDESTRUCT
+	initCode := append([]byte{0x73}, beneficiary.Bytes()...)
+	initCode = append(initCode, 0xff)
+	_, contract, _, err := machine.Create(sender, initCode, 1_000_000, createValue)
+	s.Require().NoError(err)
+	s.Require().True(db.HasSelfDestructed(contract))
+	s.Require().True(db.IsNewContract(contract))
+	s.Require().Empty(db.GetCode(contract))
+
+	// Native x/bank deposit to the self-destructed constructor address in the same tx.
+	s.nativeDepositInPrecompileFlow(db, sender, contract, nativeDeposit)
+	s.Require().Equal(uint64(nativeDeposit), db.GetBalance(contract).Uint64())
+
+	// EIP-7708 burn log should report the exact post-selfdestruct balance before commit.
+	s.assertBurnLog(db, contract, uint64(nativeDeposit))
+
+	s.Require().NoError(db.Commit())
+
+	ctx := s.Network.GetContext()
+	ek := s.Network.App.GetEVMKeeper()
+	s.Require().Nil(ek.GetAccount(ctx, contract))
+	s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(ctx, sdk.AccAddress(contract.Bytes())))
+	s.Require().True(ek.GetBalance(ctx, contract).IsZero())
+	s.Require().Equal(createValue, ek.GetBalance(ctx, beneficiary))
+
+	supplyAfter, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+	s.Require().Equal(supplyBefore.Sub(math.NewInt(nativeDeposit)).String(), supplyAfter.String())
+}
+
+// TestConstructorSelfDestructOnPreFundedAddress verifies that deploying a
+// constructor-SELFDESTRUCT contract to a pre-funded address (which already has
+// a BaseAccount in x/auth and zero runtime code) succeeds on Commit for both
+// external-beneficiary and self-beneficiary destruction.
+func (s *KeeperTestSuite) TestConstructorSelfDestructOnPreFundedAddress() {
+	testCases := []struct {
+		name      string
+		burnToSlf bool
+	}{
+		{name: "beneficiary receives pre-funded and creation value", burnToSlf: false},
+		{name: "self-destruct to self burns pre-funded and creation value", burnToSlf: true},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			sender := s.Keyring.GetAddr(0)
+			ctx := s.Network.GetContext()
+			bk := s.Network.App.GetBankKeeper()
+
+			prefund := int64(300_000)
+			createValue := uint256.NewInt(200_000)
+			target := crypto.CreateAddress(sender, s.StateDB().GetNonce(sender))
+			s.Require().NoError(bk.SendCoins(
+				ctx,
+				sdk.AccAddress(sender.Bytes()),
+				sdk.AccAddress(target.Bytes()),
+				sdk.NewCoins(sdk.NewCoin(types.GetEVMCoinExtendedDenom(), math.NewInt(prefund))),
+			))
+			s.Require().NotNil(s.Network.App.GetAccountKeeper().GetAccount(ctx, sdk.AccAddress(target.Bytes())))
+
+			supplyBefore, gap := s.supplyGap()
+			s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+			db := s.StateDB()
+			machine := s.newSupplyTestEVM(db)
+			beneficiary := utiltx.GenerateAddress()
+			var initCode []byte
+			if tc.burnToSlf {
+				// ADDRESS SELFDESTRUCT
+				initCode = []byte{0x30, 0xff}
+			} else {
+				// PUSH20 beneficiary SELFDESTRUCT
+				initCode = append([]byte{0x73}, beneficiary.Bytes()...)
+				initCode = append(initCode, 0xff)
+			}
+
+			_, contract, _, err := machine.Create(sender, initCode, 1_000_000, createValue)
+			s.Require().NoError(err)
+			s.Require().Equal(target, contract)
+			s.Require().True(db.HasSelfDestructed(contract))
+			s.Require().NoError(db.Commit())
+
+			ctx = s.Network.GetContext()
+			ek := s.Network.App.GetEVMKeeper()
+			s.Require().Nil(ek.GetAccount(ctx, contract))
+			s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(ctx, sdk.AccAddress(contract.Bytes())))
+			s.Require().True(ek.GetBalance(ctx, contract).IsZero())
+
+			supplyAfter, gap := s.supplyGap()
+			s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+			if tc.burnToSlf {
+				burned := math.NewInt(prefund).Add(math.NewIntFromBigInt(createValue.ToBig()))
+				s.Require().Equal(supplyBefore.Sub(burned).String(), supplyAfter.String())
+			} else {
+				s.Require().Equal(supplyBefore.String(), supplyAfter.String())
+				expectedBeneficiary := new(uint256.Int).Add(uint256.NewInt(uint64(prefund)), createValue)
+				s.Require().Equal(expectedBeneficiary, ek.GetBalance(ctx, beneficiary))
+			}
+		})
+	}
+}
+
+// TestConstructorSelfDestructAfterPrecompileFlushCleansAccountAndStorage checks
+// that if a constructor writes storage and triggers a precompile flush before
+// executing SELFDESTRUCT, Commit cleans up the flushed auth account, balance,
+// and storage slots.
+func (s *KeeperTestSuite) TestConstructorSelfDestructAfterPrecompileFlushCleansAccountAndStorage() {
+	sender := s.Keyring.GetAddr(0)
+	beneficiary := utiltx.GenerateAddress()
+	storageKey := common.HexToHash("0x01")
+	value := uint256.NewInt(150_000)
+
+	supplyBefore, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+	db := s.StateDB()
+	machine := s.newSupplyTestEVM(db)
+
+	// Build real initcode:
+	//   SSTORE(0x01, 0xdeadbeef)
+	//   MSTORE(0, selector("totalSupply()"))
+	//   ok := STATICCALL(gas, BankPrecompileAddress, 28, 4, 0, 0)
+	//   if !ok { INVALID }
+	//   SELFDESTRUCT(beneficiary)
+	selector := bankprecompile.ABI.Methods["totalSupply"].ID
+	bankPrecompileAddr := common.HexToAddress(types.BankPrecompileAddress)
+	initCode := []byte{
+		0x63, 0xde, 0xad, 0xbe, 0xef, // PUSH4 0xdeadbeef
+		0x60, 0x01, // PUSH1 0x01
+		0x55,                                                     // SSTORE
+		0x63, selector[0], selector[1], selector[2], selector[3], // PUSH4 selector
+		0x60, 0x00, // PUSH1 0x00
+		0x52,       // MSTORE (selector at bytes 28..31)
+		0x60, 0x00, // retSize = 0
+		0x60, 0x00, // retOffset = 0
+		0x60, 0x04, // argsSize = 4
+		0x60, 0x1c, // argsOffset = 28
+		0x73, // PUSH20 BankPrecompileAddress
+	}
+	initCode = append(initCode, bankPrecompileAddr.Bytes()...)
+	initCode = append(initCode, 0x5a, 0xfa) // GAS, STATICCALL
+	const jumpDest byte = 51
+	s.Require().Equal(int(jumpDest), len(initCode)+4)
+	initCode = append(initCode,
+		0x60, jumpDest, // PUSH1 jumpDest
+		0x57, // JUMPI
+		0xfe, // INVALID
+		0x5b, // JUMPDEST
+		0x73, // PUSH20 beneficiary
+	)
+	initCode = append(initCode, beneficiary.Bytes()...)
+	initCode = append(initCode, 0xff) // SELFDESTRUCT
+
+	_, contract, _, err := machine.Create(sender, initCode, 1_000_000, value)
+	s.Require().NoError(err)
+	s.Require().True(db.HasSelfDestructed(contract))
+	s.Require().True(db.IsNewContract(contract))
+
+	// Verify the precompile call actually flushed BaseAccount and storage to cacheCtx mid-constructor.
+	cacheCtx, err := db.GetCacheContext()
+	s.Require().NoError(err)
+	s.Require().NotNil(s.Network.App.GetAccountKeeper().GetAccount(cacheCtx, sdk.AccAddress(contract.Bytes())))
+	s.Require().Equal(common.HexToHash("0xdeadbeef"), s.Network.App.GetEVMKeeper().GetState(cacheCtx, contract, storageKey))
+
+	s.Require().NoError(db.Commit())
+
+	ctx := s.Network.GetContext()
+	ek := s.Network.App.GetEVMKeeper()
+	s.Require().Nil(ek.GetAccount(ctx, contract))
+	s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(ctx, sdk.AccAddress(contract.Bytes())))
+	s.Require().Equal(common.Hash{}, ek.GetState(ctx, contract, storageKey))
+	s.Require().Equal(value, ek.GetBalance(ctx, beneficiary))
+
+	supplyAfter, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+	s.Require().Equal(supplyBefore.String(), supplyAfter.String())
+}
+
+// TestConstructorSelfDestructBurnsLockedBalance verifies that a pre-funded
+// vesting account (holding locked EVM coins) targeted by a constructor
+// SELFDESTRUCT to self is deleted cleanly and its locked EVM balance is burned
+// from x/bank total supply.
+func (s *KeeperTestSuite) TestConstructorSelfDestructBurnsLockedBalance() {
+	sender := s.Keyring.GetAddr(0)
+	ctx := s.Network.GetContext()
+	ak := s.Network.App.GetAccountKeeper()
+	bk := s.Network.App.GetBankKeeper()
+
+	target := crypto.CreateAddress(sender, s.StateDB().GetNonce(sender))
+	locked := sdk.NewCoins(sdk.NewCoin(types.GetEVMCoinExtendedDenom(), math.NewInt(1_000_000)))
+	vestingAcc, err := vestingtypes.NewContinuousVestingAccount(
+		authtypes.NewBaseAccountWithAddress(target.Bytes()), locked,
+		ctx.BlockTime().Unix(), ctx.BlockTime().Add(time.Hour).Unix(),
+	)
+	s.Require().NoError(err)
+	ak.SetAccount(ctx, ak.NewAccount(ctx, vestingAcc))
+	s.Require().NoError(bk.SendCoins(ctx, sender.Bytes(), target.Bytes(), locked))
+	s.Require().True(bk.LockedCoins(ctx, target.Bytes()).Equal(locked))
+
+	supplyBefore, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+	db := s.StateDB()
+	machine := s.newSupplyTestEVM(db)
+	// ADDRESS SELFDESTRUCT (constructor self-destruct without runtime code)
+	_, contract, _, err := machine.Create(sender, []byte{0x30, 0xff}, 1_000_000, uint256.NewInt(0))
+	s.Require().NoError(err)
+	s.Require().Equal(target, contract)
+	s.Require().True(db.HasSelfDestructed(contract))
+	s.Require().Empty(db.GetCode(contract))
+	s.Require().NoError(db.Commit())
+
+	ctx = s.Network.GetContext()
+	ek := s.Network.App.GetEVMKeeper()
+	s.Require().Nil(ek.GetAccount(ctx, contract))
+	s.Require().Nil(ak.GetAccount(ctx, sdk.AccAddress(contract.Bytes())))
+	s.Require().True(ek.GetBalance(ctx, contract).IsZero())
+
+	supplyAfter, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+	s.Require().Equal(supplyBefore.Sub(locked.AmountOf(types.GetEVMCoinExtendedDenom())).String(), supplyAfter.String())
+}
+
+// TestConstructorSelfDestructRepeatedFlushAndFinalCommit checks idempotency and
+// supply accounting across multiple native deposits and repeated FlushToCacheCtx
+// calls before the final Commit.
+func (s *KeeperTestSuite) TestConstructorSelfDestructRepeatedFlushAndFinalCommit() {
+	sender := s.Keyring.GetAddr(0)
+	beneficiary := utiltx.GenerateAddress()
+	deposit1 := int64(110_000)
+	deposit2 := int64(90_000)
+
+	supplyBefore, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+	db := s.StateDB()
+	machine := s.newSupplyTestEVM(db)
+	initCode := append([]byte{0x73}, beneficiary.Bytes()...)
+	initCode = append(initCode, 0xff)
+	_, contract, _, err := machine.Create(sender, initCode, 1_000_000, uint256.NewInt(0))
+	s.Require().NoError(err)
+
+	bk := s.Network.App.GetBankKeeper()
+	denom := types.GetEVMCoinExtendedDenom()
+
+	// Deposit #1 -> flush (deletes deposit #1 in cacheCtx) -> extra idempotent flush.
+	// Intermediate flushes must not burn total supply prematurely.
+	s.nativeDepositInPrecompileFlow(db, sender, contract, deposit1)
+	cacheCtx, err := db.GetCacheContext()
+	s.Require().NoError(err)
+	s.Require().Equal(uint64(deposit1), s.Network.App.GetEVMKeeper().GetBalance(cacheCtx, contract).Uint64())
+
+	s.Require().NoError(db.FlushToCacheCtx())
+	s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(cacheCtx, sdk.AccAddress(contract.Bytes())))
+	s.Require().True(s.Network.App.GetEVMKeeper().GetBalance(cacheCtx, contract).IsZero())
+	s.Require().Equal(supplyBefore.String(), bk.GetSupply(cacheCtx, denom).Amount.String())
+
+	s.Require().NoError(db.FlushToCacheCtx())
+	s.Require().Equal(supplyBefore.String(), bk.GetSupply(cacheCtx, denom).Amount.String())
+
+	// Deposit #2 -> in-memory StateDB holds cumulative sum; cacheCtx holds deposit #2 until flush.
+	s.nativeDepositInPrecompileFlow(db, sender, contract, deposit2)
+	s.Require().Equal(uint64(deposit1+deposit2), db.GetBalance(contract).Uint64())
+	s.Require().Equal(uint64(deposit2), s.Network.App.GetEVMKeeper().GetBalance(cacheCtx, contract).Uint64())
+
+	// EIP-7708 burn log reports the total burned balance once.
+	s.assertBurnLog(db, contract, uint64(deposit1+deposit2))
+
+	s.Require().NoError(db.FlushToCacheCtx())
+	s.Require().Equal(supplyBefore.String(), bk.GetSupply(cacheCtx, denom).Amount.String())
+	s.Require().NoError(db.Commit())
+
+	ctx := s.Network.GetContext()
+	ek := s.Network.App.GetEVMKeeper()
+	s.Require().Nil(ek.GetAccount(ctx, contract))
+	s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(ctx, sdk.AccAddress(contract.Bytes())))
+	s.Require().True(ek.GetBalance(ctx, contract).IsZero())
+
+	supplyAfter, gap := s.supplyGap()
+	s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+	s.Require().Equal(supplyBefore.Sub(math.NewInt(deposit1+deposit2)).String(), supplyAfter.String())
+}
+
+// TestConstructorSelfDestructRollbackConsistency verifies that Snapshot /
+// RevertToSnapshot preserves account, balance, destroyed-balance, and event
+// consistency around constructor SELFDESTRUCT and native deposits.
+func (s *KeeperTestSuite) TestConstructorSelfDestructRollbackConsistency() {
+	s.Run("reverted inner deposit and flush after outer constructor selfdestruct", func() {
+		s.SetupTest()
+		sender := s.Keyring.GetAddr(0)
+		beneficiary := utiltx.GenerateAddress()
+		outerDeposit := int64(100_000)
+		innerDeposit := int64(75_000)
+		postRevertDeposit := int64(25_000)
+
+		supplyBefore, gap := s.supplyGap()
+		s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+		db := s.StateDB()
+		machine := s.newSupplyTestEVM(db)
+		initCode := append([]byte{0x73}, beneficiary.Bytes()...)
+		initCode = append(initCode, 0xff)
+		_, contract, _, err := machine.Create(sender, initCode, 1_000_000, uint256.NewInt(0))
+		s.Require().NoError(err)
+
+		// Outer native deposit #1.
+		s.nativeDepositInPrecompileFlow(db, sender, contract, outerDeposit)
+		cacheCtx, err := db.GetCacheContext()
+		s.Require().NoError(err)
+		eventsBeforeSnap := append(sdk.Events(nil), cacheCtx.EventManager().Events()...)
+		// Record exact IsEventProcessed boundary for every index 0..N prior to snapshot.
+		eventCountBeforeSnap := len(eventsBeforeSnap)
+		processedBeforeSnap := make([]bool, eventCountBeforeSnap+1)
+		for i := 0; i <= eventCountBeforeSnap; i++ {
+			processedBeforeSnap[i] = db.IsEventProcessed(i)
+		}
+
+		// Inner frame snapshots, flushes/deletes deposit #1, deposits #2, then reverts.
+		rev := db.Snapshot()
+		s.nativeDepositInPrecompileFlow(db, sender, contract, innerDeposit)
+		s.Require().Equal(uint64(outerDeposit+innerDeposit), db.GetBalance(contract).Uint64())
+		s.Require().Greater(len(cacheCtx.EventManager().Events()), eventCountBeforeSnap)
+		// Verify the inner flush actually advanced the processed-event boundary before revert.
+		processedChanged := false
+		for i := 0; i <= eventCountBeforeSnap; i++ {
+			if db.IsEventProcessed(i) != processedBeforeSnap[i] {
+				processedChanged = true
+				break
+			}
+		}
+		s.Require().True(processedChanged, "inner flush should advance processedEventsCount")
+		db.RevertToSnapshot(rev)
+
+		// Immediately after revert: cacheCtx balance, events, and exact processed-event boundary are restored.
+		s.Require().Equal(uint64(outerDeposit), db.GetBalance(contract).Uint64())
+		s.Require().Equal(uint64(outerDeposit), s.Network.App.GetEVMKeeper().GetBalance(cacheCtx, contract).Uint64())
+		s.Require().Equal(eventsBeforeSnap, cacheCtx.EventManager().Events())
+		for i := 0; i <= eventCountBeforeSnap; i++ {
+			s.Require().Equal(processedBeforeSnap[i], db.IsEventProcessed(i), "IsEventProcessed(%d) mismatch after revert", i)
+		}
+
+		// A subsequent deposit after revert must be applied exactly once (no double-counting).
+		s.nativeDepositInPrecompileFlow(db, sender, contract, postRevertDeposit)
+		s.Require().Equal(uint64(outerDeposit+postRevertDeposit), db.GetBalance(contract).Uint64())
+
+		// EIP-7708 burn log must reflect only outerDeposit + postRevertDeposit (excluding reverted innerDeposit).
+		s.assertBurnLog(db, contract, uint64(outerDeposit+postRevertDeposit))
+
+		// Only outerDeposit + postRevertDeposit must be burned on final Commit.
+		s.Require().NoError(db.Commit())
+
+		ctx := s.Network.GetContext()
+		ek := s.Network.App.GetEVMKeeper()
+		s.Require().Nil(ek.GetAccount(ctx, contract))
+		s.Require().True(ek.GetBalance(ctx, contract).IsZero())
+
+		supplyAfter, gap := s.supplyGap()
+		s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+		s.Require().Equal(supplyBefore.Sub(math.NewInt(outerDeposit+postRevertDeposit)).String(), supplyAfter.String())
+	})
+
+	s.Run("reverted constructor selfdestruct on pre-funded address preserves account", func() {
+		s.SetupTest()
+		sender := s.Keyring.GetAddr(0)
+		ctx := s.Network.GetContext()
+		bk := s.Network.App.GetBankKeeper()
+
+		prefund := int64(250_000)
+		target := crypto.CreateAddress(sender, s.StateDB().GetNonce(sender))
+		s.Require().NoError(bk.SendCoins(
+			ctx,
+			sdk.AccAddress(sender.Bytes()),
+			sdk.AccAddress(target.Bytes()),
+			sdk.NewCoins(sdk.NewCoin(types.GetEVMCoinExtendedDenom(), math.NewInt(prefund))),
+		))
+
+		supplyBefore, gap := s.supplyGap()
+		s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+
+		db := s.StateDB()
+		machine := s.newSupplyTestEVM(db)
+
+		rev := db.Snapshot()
+		_, contract, _, err := machine.Create(sender, []byte{0x30, 0xff}, 1_000_000, uint256.NewInt(50_000))
+		s.Require().NoError(err)
+		s.Require().Equal(target, contract)
+
+		// Flush inside reverted frame, then revert.
+		cacheCtx, err := db.GetCacheContext()
+		s.Require().NoError(err)
+		msSnap := db.MultiStoreSnapshot()
+		s.Require().NoError(db.AddPrecompileFn(msSnap))
+		s.Require().NoError(db.FlushToCacheCtx())
+		s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(cacheCtx, sdk.AccAddress(target.Bytes())))
+
+		db.RevertToSnapshot(rev)
+		s.Require().NoError(db.Commit())
+
+		ctx = s.Network.GetContext()
+		ek := s.Network.App.GetEVMKeeper()
+		s.Require().NotNil(ek.GetAccount(ctx, target))
+		s.Require().Equal(uint64(prefund), ek.GetBalance(ctx, target).Uint64())
+
+		supplyAfter, gap := s.supplyGap()
+		s.Require().True(gap.IsZero(), "supply/balances gap: %s", gap)
+		s.Require().Equal(supplyBefore.String(), supplyAfter.String())
+	})
+}
+
+// TestSelfDestructProtectionsPreserved checks that existing protections for
+// EOAs, EIP-7702 delegated EOAs, module accounts, blocked precompiles, and
+// staking positions are preserved even with same-tx constructor self-destruct
+// support.
+func (s *KeeperTestSuite) TestSelfDestructProtectionsPreserved() {
+	s.Run("ordinary EOA cannot be self-destructed via StateDB", func() {
+		s.SetupTest()
+		eoa := s.Keyring.GetAddr(0)
+		balBefore := s.Network.App.GetEVMKeeper().GetBalance(s.Network.GetContext(), eoa)
+
+		db := s.StateDB()
+		db.SelfDestruct(eoa)
+		err := db.Commit()
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+
+		ctx := s.Network.GetContext()
+		s.Require().NotNil(s.Network.App.GetEVMKeeper().GetAccount(ctx, eoa))
+		s.Require().Equal(balBefore, s.Network.App.GetEVMKeeper().GetBalance(ctx, eoa))
+	})
+
+	s.Run("EIP-7702 delegated EOA cannot be self-destructed", func() {
+		s.SetupTest()
+		eoa := s.Keyring.GetAddr(0)
+		target := utiltx.GenerateAddress()
+		delegationCode := ethtypes.AddressToDelegation(target)
+
+		// Persist delegation code on EOA.
+		db := s.StateDB()
+		db.SetCode(eoa, delegationCode, tracing.CodeChangeAuthorization)
+		s.Require().NoError(db.Commit())
+
+		// Attempting to self-destruct the delegated EOA (even if marked newContract) must fail.
+		db = s.StateDB()
+		db.CreateContract(eoa)
+		db.SelfDestruct(eoa)
+		err := db.Commit()
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+
+		ctx := s.Network.GetContext()
+		ek := s.Network.App.GetEVMKeeper()
+		s.Require().NotNil(ek.GetAccount(ctx, eoa))
+		s.Require().Equal(delegationCode, ek.GetCode(ctx, ek.GetCodeHash(ctx, eoa)))
+	})
+
+	s.Run("active EOA with recorded public key cannot be deleted via DeleteNewContract", func() {
+		s.SetupTest()
+		eoa := s.Keyring.GetAddr(0)
+		ctx := s.Network.GetContext()
+		ak := s.Network.App.GetAccountKeeper()
+		acct := ak.GetAccount(ctx, sdk.AccAddress(eoa.Bytes()))
+		s.Require().NotNil(acct)
+		s.Require().NoError(acct.SetPubKey(s.Keyring.GetPrivKey(0).PubKey()))
+		ak.SetAccount(ctx, acct)
+		balBefore := s.Network.App.GetEVMKeeper().GetBalance(ctx, eoa)
+
+		err := s.Network.App.GetEVMKeeper().DeleteNewContract(ctx, eoa)
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+		s.Require().NotNil(ak.GetAccount(ctx, sdk.AccAddress(eoa.Bytes())))
+		s.Require().Equal(balBefore, s.Network.App.GetEVMKeeper().GetBalance(ctx, eoa))
+	})
+
+	s.Run("materialized and unmaterialized module accounts cannot be self-destructed", func() {
+		s.SetupTest()
+		bondedPool := common.BytesToAddress(authtypes.NewModuleAddress(stakingtypes.BondedPoolName).Bytes())
+		feemarketMod := common.BytesToAddress(authtypes.NewModuleAddress(feemarkettypes.ModuleName).Bytes())
+
+		for _, modAddr := range []common.Address{bondedPool, feemarketMod} {
+			db := s.StateDB()
+			if !db.Exist(modAddr) {
+				db.CreateAccount(modAddr)
+			}
+			db.CreateContract(modAddr)
+			db.SelfDestruct(modAddr)
+			err := db.Commit()
+			s.Require().Error(err)
+			s.Require().ErrorContains(err, "is not allowed to be self-destructed")
+		}
+
+		ctx := s.Network.GetContext()
+		s.Require().NotNil(s.Network.App.GetAccountKeeper().GetAccount(ctx, authtypes.NewModuleAddress(stakingtypes.BondedPoolName)))
+		s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(ctx, authtypes.NewModuleAddress(feemarkettypes.ModuleName)))
+	})
+
+	s.Run("same-tx EIP-7702 delegated EOA cannot be self-destructed", func() {
+		s.SetupTest()
+		eoa := s.Keyring.GetAddr(0)
+		target := utiltx.GenerateAddress()
+		delegationCode := ethtypes.AddressToDelegation(target)
+
+		db := s.StateDB()
+		db.SetCode(eoa, delegationCode, tracing.CodeChangeAuthorization)
+		db.CreateContract(eoa)
+		db.SelfDestruct(eoa)
+		err := db.Commit()
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+
+		ctx := s.Network.GetContext()
+		ek := s.Network.App.GetEVMKeeper()
+		s.Require().NotNil(ek.GetAccount(ctx, eoa))
+		s.Require().Empty(ek.GetCode(ctx, ek.GetCodeHash(ctx, eoa)))
+	})
+
+	s.Run("blocked precompile address cannot be self-destructed", func() {
+		s.SetupTest()
+		precompileAddr := common.HexToAddress(types.Bech32PrecompileAddress)
+		cosmosAddr := sdk.AccAddress(precompileAddr.Bytes())
+
+		// Unmaterialized precompile address.
+		db := s.StateDB()
+		db.CreateAccount(precompileAddr)
+		db.CreateContract(precompileAddr)
+		db.SelfDestruct(precompileAddr)
+		err := db.Commit()
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "is not allowed to be self-destructed")
+		s.Require().Nil(s.Network.App.GetAccountKeeper().GetAccount(s.Network.GetContext(), cosmosAddr))
+
+		// Materialized precompile address.
+		ctx := s.Network.GetContext()
+		acc := s.Network.App.GetAccountKeeper().NewAccountWithAddress(ctx, cosmosAddr)
+		s.Network.App.GetAccountKeeper().SetAccount(ctx, acc)
+		db = s.StateDB()
+		db.CreateContract(precompileAddr)
+		db.SelfDestruct(precompileAddr)
+		err = db.Commit()
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "is not allowed to be self-destructed")
+		s.Require().NotNil(s.Network.App.GetAccountKeeper().GetAccount(s.Network.GetContext(), cosmosAddr))
+	})
+
+	s.Run("same-tx constructor self-destruct with staking position is rejected", func() {
+		s.SetupTest()
+		sender := s.Keyring.GetAddr(0)
+		ctx := s.Network.GetContext()
+
+		// Prepare a contract address and give it a real delegation via x/staking.
+		contract := crypto.CreateAddress(sender, s.StateDB().GetNonce(sender))
+		contractAcc := sdk.AccAddress(contract.Bytes())
+		stakeAmt := math.NewInt(1_000_000)
+		s.Require().NoError(s.Network.App.GetBankKeeper().SendCoins(
+			ctx,
+			sdk.AccAddress(sender.Bytes()),
+			contractAcc,
+			sdk.NewCoins(sdk.NewCoin(s.Network.GetBaseDenom(), stakeAmt)),
+		))
+		vals, err := s.Network.App.GetStakingKeeper().GetAllValidators(ctx)
+		s.Require().NoError(err)
+		s.Require().NotEmpty(vals)
+		_, err = s.Network.App.GetStakingKeeper().Delegate(ctx, contractAcc, stakeAmt, stakingtypes.Unbonded, vals[0], true)
+		s.Require().NoError(err)
+
+		db := s.StateDB()
+		machine := s.newSupplyTestEVM(db)
+		_, created, _, err := machine.Create(sender, []byte{0x30, 0xff}, 1_000_000, uint256.NewInt(0))
+		s.Require().NoError(err)
+		s.Require().Equal(contract, created)
+
+		err = db.Commit()
+		s.Require().Error(err)
+		s.Require().ErrorContains(err, "staking positions")
+
+		// Account and staking position must remain intact after failed atomic Commit.
+		ctx = s.Network.GetContext()
+		s.Require().NotNil(s.Network.App.GetAccountKeeper().GetAccount(ctx, contractAcc))
+		dels, err := s.Network.App.GetStakingKeeper().GetAllDelegatorDelegations(ctx, contractAcc)
+		s.Require().NoError(err)
+		s.Require().NotEmpty(dels)
+	})
 }
