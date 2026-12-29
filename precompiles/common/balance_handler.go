@@ -3,7 +3,7 @@ package common
 import (
 	"fmt"
 
-	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/cosmos/evm/x/vm/statedb"
 
@@ -43,32 +43,21 @@ func (bh *BalanceHandler) BeforeBalanceChange(ctx sdk.Context) {
 	bh.prevEventsLen = len(ctx.EventManager().Events())
 }
 
-// AfterBalanceChange processes the recorded events and updates the stateDB accordingly.
-// It handles the bank events for coin spent and coin received, updating the balances
-// of the spender and receiver addresses respectively.
+// AfterBalanceChange validates balance events and imports loaded accounts'
+// absolute balances from the active native view.
+// Forwarded events can be observed repeatedly without applying a delta twice.
 //
-// NOTES: Balance change events involving BlockedAddresses are bypassed.
-// Native balances are handled separately to prevent cases where a bank coin transfer
-// initiated by a precompile is unintentionally overwritten by balance changes from within a contract.
-// Typically, accounts registered as BlockedAddresses in app.go—such as module accounts—are not expected to receive coins.
-//
-// As a result, even if a module account is marked as a BlockedAddress, a keeper-level SendCoins operation
-// can emit an x/bank event in which the module account appears as a spender or receiver.
-// If such events are parsed and used to invoke StateDB.AddBalance or StateDB.SubBalance, authorization errors can occur.
-//
-// To prevent this, balance changes from events involving blocked addresses are not applied to the StateDB.
-// Instead, the state changes resulting from the precompile call are applied directly via the MultiStore.
+// NOTES: Balance change events involving BlockedAddresses are excluded from
+// balance reconciliation. Module accounts and other blocked addresses may still
+// appear in x/bank coin_spent/coin_received events emitted during keeper-level
+// transfers; reconciling them into EVM StateDB is unnecessary and could lead to
+// unintended account mutations. Their state changes remain managed directly by
+// the underlying MultiStore.
 func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.StateDB) error {
 	events := ctx.EventManager().Events()
+	var addresses []common.Address
 
-	for i, event := range events[bh.prevEventsLen:] {
-		eventIdx := bh.prevEventsLen + i
-
-		// Skip events already processed by flushing before the precompile was called.
-		if stateDB.IsEventProcessed(eventIdx) {
-			continue
-		}
-
+	for _, event := range events[bh.prevEventsLen:] {
 		switch event.Type {
 		case banktypes.EventTypeCoinSpent:
 			spenderAddr, err := ParseAddress(event, banktypes.AttributeKeySpender)
@@ -76,20 +65,19 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 				return fmt.Errorf("failed to parse spender address from event %q: %w", banktypes.EventTypeCoinSpent, err)
 			}
 			spenderEVMAddr, ok := addressToEVM(spenderAddr)
-			if !ok {
-				break
-			}
-			if bh.bankKeeper.BlockedAddr(spenderAddr) {
-				// Bypass blocked addresses
-				break
+			if !ok || bh.bankKeeper.BlockedAddr(spenderAddr) {
+				continue
 			}
 
 			amount, err := ParseAmount(event)
 			if err != nil {
 				return fmt.Errorf("failed to parse amount from event %q: %w", banktypes.EventTypeCoinSpent, err)
 			}
+			if amount.IsZero() {
+				continue
+			}
 
-			stateDB.SubBalance(spenderEVMAddr, amount, tracing.BalanceChangeUnspecified)
+			addresses = append(addresses, spenderEVMAddr)
 
 		case banktypes.EventTypeCoinReceived:
 			receiverAddr, err := ParseAddress(event, banktypes.AttributeKeyReceiver)
@@ -97,23 +85,35 @@ func (bh *BalanceHandler) AfterBalanceChange(ctx sdk.Context, stateDB *statedb.S
 				return fmt.Errorf("failed to parse receiver address from event %q: %w", banktypes.EventTypeCoinReceived, err)
 			}
 			receiverEVMAddr, ok := addressToEVM(receiverAddr)
-			if !ok {
-				break
-			}
-			if bh.bankKeeper.BlockedAddr(receiverAddr) {
-				// Bypass blocked addresses
-				break
+			if !ok || bh.bankKeeper.BlockedAddr(receiverAddr) {
+				continue
 			}
 
 			amount, err := ParseAmount(event)
 			if err != nil {
 				return fmt.Errorf("failed to parse amount from event %q: %w", banktypes.EventTypeCoinReceived, err)
 			}
+			if amount.IsZero() {
+				continue
+			}
 
-			stateDB.AddBalance(receiverEVMAddr, amount, tracing.BalanceChangeUnspecified)
+			addresses = append(addresses, receiverEVMAddr)
+
+		default:
+			continue
 		}
-
-		stateDB.MarkEventProcessed(eventIdx)
+	}
+	if len(addresses) != 0 {
+		if err := stateDB.ReconcileNativeBalances(ctx, addresses...); err != nil {
+			return err
+		}
+	}
+	// Keep the legacy observation API consistent; balance correctness no
+	// longer depends on event-manager-local indices surviving forwarding.
+	for i := range events {
+		if !stateDB.IsEventProcessed(i) {
+			stateDB.MarkEventProcessed(i)
+		}
 	}
 
 	return nil

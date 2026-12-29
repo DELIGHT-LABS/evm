@@ -205,7 +205,7 @@ func (s *stateObject) Code() []byte {
 		return nil
 	}
 
-	code := s.db.keeper.GetCode(s.db.ctx, common.BytesToHash(s.CodeHash()))
+	code := s.db.keeper.GetCode(s.db.readCtx(), common.BytesToHash(s.CodeHash()))
 	s.code = code
 
 	return code

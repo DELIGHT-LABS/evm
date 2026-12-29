@@ -24,6 +24,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
 
+	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
+
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -101,6 +103,7 @@ type (
 	}
 	selfDestructChange struct {
 		account *common.Address
+		prev    bool
 	}
 
 	// Changes to individual accounts.
@@ -132,6 +135,10 @@ type (
 	destroyedBalanceChange struct {
 		prev *big.Int
 	}
+	flushedSelfDestructBalanceChange struct {
+		account common.Address
+		prev    *uint256.Int
+	}
 	addLogChange struct{}
 
 	// Changes to the access list
@@ -143,9 +150,14 @@ type (
 		slot    *common.Hash
 	}
 	precompileCallChange struct {
+		store                   vmstoretypes.Snapshotter
 		snapshot                int
+		events                  *sdk.EventManager
 		prevEvents              sdk.Events
 		prevProcessedEventCount int
+	}
+	cacheObjectChange struct {
+		account common.Address
 	}
 	createContractChange struct {
 		account *common.Address
@@ -163,10 +175,12 @@ var (
 	_ JournalEntry = codeChange{}
 	_ JournalEntry = refundChange{}
 	_ JournalEntry = destroyedBalanceChange{}
+	_ JournalEntry = flushedSelfDestructBalanceChange{}
 	_ JournalEntry = addLogChange{}
 	_ JournalEntry = accessListAddAccountChange{}
 	_ JournalEntry = accessListAddSlotChange{}
 	_ JournalEntry = precompileCallChange{}
+	_ JournalEntry = cacheObjectChange{}
 )
 
 func (ch createContractChange) Revert(s *StateDB) {
@@ -178,14 +192,8 @@ func (ch createContractChange) Dirtied() *common.Address {
 }
 
 func (pc precompileCallChange) Revert(s *StateDB) {
-	// rollback multi store from cache ctx to the previous
-	// state stored in the snapshot
-	s.RevertMultiStore(pc.snapshot)
-
-	// Restore events to the state before this precompile call
-	s.cacheCtx.EventManager().OverrideEvents(pc.prevEvents)
-
-	// Restore processed events counter
+	pc.store.RevertToSnapshot(pc.snapshot)
+	pc.events.OverrideEvents(pc.prevEvents)
 	s.processedEventsCount = pc.prevProcessedEventCount
 
 	// NOTE: the precompile calls counter is deliberately NOT restored,
@@ -195,6 +203,14 @@ func (pc precompileCallChange) Revert(s *StateDB) {
 }
 
 func (pc precompileCallChange) Dirtied() *common.Address {
+	return nil
+}
+
+func (ch cacheObjectChange) Revert(s *StateDB) {
+	delete(s.stateObjects, ch.account)
+}
+
+func (ch cacheObjectChange) Dirtied() *common.Address {
 	return nil
 }
 
@@ -209,7 +225,7 @@ func (ch createObjectChange) Dirtied() *common.Address {
 func (ch selfDestructChange) Revert(s *StateDB) {
 	obj := s.getStateObject(*ch.account)
 	if obj != nil {
-		obj.selfDestructed = false
+		obj.selfDestructed = ch.prev
 	}
 }
 
@@ -270,6 +286,21 @@ func (ch destroyedBalanceChange) Revert(s *StateDB) {
 }
 
 func (ch destroyedBalanceChange) Dirtied() *common.Address {
+	return nil
+}
+
+func (ch flushedSelfDestructBalanceChange) Revert(s *StateDB) {
+	if ch.prev == nil {
+		delete(s.flushedSelfDestructBalance, ch.account)
+		return
+	}
+	if s.flushedSelfDestructBalance == nil {
+		s.flushedSelfDestructBalance = make(map[common.Address]*uint256.Int)
+	}
+	s.flushedSelfDestructBalance[ch.account] = ch.prev
+}
+
+func (ch flushedSelfDestructBalanceChange) Dirtied() *common.Address {
 	return nil
 }
 

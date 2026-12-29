@@ -20,11 +20,9 @@ import (
 
 	"github.com/cosmos/evm/x/vm/store/snapshotmulti"
 	vmstoretypes "github.com/cosmos/evm/x/vm/store/types"
-	"github.com/cosmos/evm/x/vm/types"
 
 	errorsmod "cosmossdk.io/errors"
 
-	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -93,6 +91,12 @@ type StateDB struct {
 	// it (e.g. SELFDESTRUCT), so this is the value to burn from the total
 	// supply on the final Commit.
 	destroyedBalance *big.Int
+
+	// flushedSelfDestructBalance records each self-destructed account's
+	// in-memory EVM balance at the moment commitWithCtx deleted its x/bank
+	// account. ReconcileNativeBalances adds this back on top of any post-delete
+	// native credits so recoverable EVM funds are not overwritten.
+	flushedSelfDestructBalance map[common.Address]*uint256.Int
 }
 
 // precompileCallScopeKey is the sdk.Context value key of the
@@ -285,11 +289,15 @@ func (s *StateDB) cache() error {
 	// Create and set snapshot store to stateDB
 	snapshotStore := snapshotmulti.NewStore(cms, storeKeys)
 	s.snapshotter = snapshotStore
-	s.cacheCtx = s.cacheCtx.WithMultiStore(snapshotStore)
+	s.processedEventsCount = 0
+	s.cacheCtx = s.cacheCtx.WithMultiStore(&nativeCacheView{
+		nativeCacheStore: snapshotStore,
+		root:             true,
+	})
 	s.writeCache = func() {
+		snapshotStore.Write()
 		eventsToEmit := s.cacheCtx.EventManager().Events()
 		s.ctx.EventManager().EmitEvents(eventsToEmit)
-		s.cacheCtx.MultiStore().(storetypes.CacheMultiStore).Write()
 	}
 
 	return nil
@@ -422,6 +430,20 @@ func (s *StateDB) GetRefund() uint64 {
 // to the database.
 func (s *StateDB) AddPreimage(_ common.Hash, _ []byte) {}
 
+func (s *StateDB) withReadGas(ctx sdk.Context) sdk.Context {
+	return ctx.
+		WithGasMeter(s.ctx.GasMeter()).
+		WithKVGasConfig(s.ctx.KVGasConfig()).
+		WithTransientKVGasConfig(s.ctx.TransientKVGasConfig())
+}
+
+func (s *StateDB) readCtx() sdk.Context {
+	if s.writeCache == nil {
+		return s.ctx
+	}
+	return s.withReadGas(s.cacheCtx)
+}
+
 // getStateObject retrieves a state object given by the address, returning nil if
 // the object is not found.
 func (s *StateDB) getStateObject(addr common.Address) *stateObject {
@@ -430,12 +452,21 @@ func (s *StateDB) getStateObject(addr common.Address) *stateObject {
 		return obj
 	}
 	// If no live objects are available, load it from keeper
-	account := s.keeper.GetAccount(s.ctx, addr)
+	// Select the live native store without also charging EVM account reads
+	// to an enclosing SDK call's meter. EVM opcode gas already accounts for
+	// these reads.
+	mutableNativeView := s.writeCache != nil
+	account := s.keeper.GetAccount(s.readCtx(), addr)
 	if account == nil {
 		return nil
 	}
 	// Insert into the live set
 	obj := newObject(s, addr, *account)
+	// Original-context reads retain ordinary immutable EVM memoization.
+	// Reads from a native working view must disappear with that view's undo.
+	if mutableNativeView {
+		s.journal.append(cacheObjectChange{account: addr})
+	}
 	s.setStateObject(obj)
 	return obj
 }
@@ -501,24 +532,10 @@ func (s *StateDB) setStateObject(object *stateObject) {
 // with a snapshot of the multi-store and events previous
 // to the precompile call.
 func (s *StateDB) AddPrecompileFn(snapshot int) error {
-	// Capture events before the precompile call
-	prevEvents := s.cacheCtx.EventManager().Events()
-
-	// Reject before mutating the counter so that rejected calls cannot
-	// advance (and eventually wrap) it back into the accepted range.
-	if s.precompileScope.calls == nil {
-		s.precompileScope.calls = new(uint64)
+	if err := s.reservePrecompileCall(); err != nil {
+		return err
 	}
-	if *s.precompileScope.calls >= types.MaxPrecompileCalls {
-		return fmt.Errorf("max calls to precompiles (%d) reached", types.MaxPrecompileCalls)
-	}
-
-	s.journal.append(precompileCallChange{
-		snapshot:                snapshot,
-		prevEvents:              prevEvents,
-		prevProcessedEventCount: s.processedEventsCount,
-	})
-	*s.precompileScope.calls++
+	s.appendPrecompileCheckpoint(snapshot)
 	return nil
 }
 
@@ -614,6 +631,7 @@ func (s *StateDB) SelfDestruct(addr common.Address) {
 	}
 	s.journal.append(selfDestructChange{
 		account: &addr,
+		prev:    stateObject.selfDestructed,
 	})
 	stateObject.markSelfDestructed()
 }
@@ -794,13 +812,17 @@ func (s *StateDB) Commit() error {
 // This function is used before any precompile call to make sure the cacheCtx
 // is updated with the latest changes within the tx (StateDB's journal entries).
 func (s *StateDB) FlushToCacheCtx() error {
-	if err := s.commitWithCtx(s.cacheCtx); err != nil {
+	ctx, err := s.GetCacheContext()
+	if err != nil {
+		return err
+	}
+	if err := s.commitWithCtx(ctx); err != nil {
 		return err
 	}
 
-	// Set counter to event count - all flushed events (from mint/burn during commit) are now accounted for.
-	// This prevents the balance handler from re-adding already flushed events.
-	s.processedEventsCount = len(s.cacheCtx.EventManager().Events())
+	// Keep the legacy processed-event observation counter aligned with events
+	// already emitted during FlushToCacheCtx.
+	s.processedEventsCount = len(ctx.EventManager().Events())
 
 	return nil
 }
@@ -827,6 +849,21 @@ func (s *StateDB) commitWithCtx(ctx sdk.Context) error {
 			}
 			if err := s.keeper.DeleteAccount(ctx, obj.Address()); err != nil {
 				return errorsmod.Wrapf(err, "failed to delete account %s", obj.Address())
+			}
+			var prevFlushed *uint256.Int
+			if s.flushedSelfDestructBalance != nil {
+				prevFlushed = s.flushedSelfDestructBalance[addr]
+			}
+			flushed := new(uint256.Int).Set(obj.Balance())
+			if prevFlushed == nil || !prevFlushed.Eq(flushed) {
+				s.journal.append(flushedSelfDestructBalanceChange{
+					account: addr,
+					prev:    prevFlushed,
+				})
+				if s.flushedSelfDestructBalance == nil {
+					s.flushedSelfDestructBalance = make(map[common.Address]*uint256.Int)
+				}
+				s.flushedSelfDestructBalance[addr] = flushed
 			}
 		} else {
 			if obj.code != nil && obj.dirtyCode {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/holiman/uint256"
 
 	"github.com/cosmos/evm/x/vm/statedb"
 	"github.com/cosmos/evm/x/vm/types"
@@ -46,6 +47,24 @@ func (k EVMKeeper) GetAccount(_ sdk.Context, addr common.Address) *statedb.Accou
 		return nil
 	}
 	return &acct.account
+}
+
+func (k EVMKeeper) GetBalance(_ sdk.Context, addr common.Address) *uint256.Int {
+	acct, ok := k.accounts[addr]
+	if !ok {
+		return new(uint256.Int)
+	}
+	total := new(big.Int)
+	if acct.account.Balance != nil {
+		total.Set(acct.account.Balance.ToBig())
+	}
+	if locked := acct.account.LockedBalanceSnapshot(); locked != nil {
+		total.Add(total, locked)
+	}
+	if total.Sign() < 0 || total.BitLen() > 256 {
+		return nil
+	}
+	return new(uint256.Int).SetBytes(total.Bytes())
 }
 
 func (k EVMKeeper) GetState(_ sdk.Context, addr common.Address, key common.Hash) common.Hash {
