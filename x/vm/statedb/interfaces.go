@@ -35,6 +35,7 @@ type Keeper interface {
 	DeleteCode(ctx sdk.Context, codeHash []byte)
 	SetCode(ctx sdk.Context, codeHash []byte, code []byte)
 	DeleteAccount(ctx sdk.Context, addr common.Address) error
+	DeleteNewContract(ctx sdk.Context, addr common.Address) error
 
 	// Getter for injected Store keys
 	// It is used for StateDB.snapshotter creation

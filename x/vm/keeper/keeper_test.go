@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -16,6 +17,7 @@ import (
 	vmtypes "github.com/cosmos/evm/x/vm/types"
 	"github.com/cosmos/evm/x/vm/types/mocks"
 
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	storetypes "github.com/cosmos/cosmos-sdk/store/v2/types"
 	"github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -89,6 +91,8 @@ func (suite *KeeperTestSuite) TestDeleteAccountWithStakingPositions() {
 	suite.vmKeeper.SetCode(suite.ctx, codeHash, code)
 
 	cosmosAddr := sdk.AccAddress(addr.Bytes())
+	suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{})
+	suite.bankKeeper.On("BlockedAddr", cosmosAddr).Return(false)
 	suite.accKeeper.On("GetAccount", mock.Anything, cosmosAddr).
 		Return(authtypes.NewBaseAccountWithAddress(cosmosAddr))
 
@@ -173,6 +177,113 @@ func (suite *KeeperTestSuite) TestDeleteAccountWithStakingPositions() {
 			suite.Require().NotNil(suite.accKeeper.GetAccount(suite.ctx, cosmosAddr))
 		})
 	}
+}
+
+func (suite *KeeperTestSuite) TestDeleteNewContractGuards() {
+	suite.Run("rejects reserved module address even when unmaterialized", func() {
+		suite.SetupTest()
+		modAddr := authtypes.NewModuleAddress("feemarket")
+		ethAddr := common.BytesToAddress(modAddr.Bytes())
+		suite.bankKeeper.On("BlockedAddr", modAddr).Return(false)
+		suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{
+			"feemarket": authtypes.NewPermissionsForAddress("feemarket", nil),
+		})
+
+		err := suite.vmKeeper.DeleteNewContract(suite.ctx, ethAddr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "is not allowed to be self-destructed")
+	})
+
+	suite.Run("rejects blocked address (e.g. precompile) without account store lookup", func() {
+		suite.SetupTest()
+		addr := common.HexToAddress(vmtypes.Bech32PrecompileAddress)
+		cosmosAddr := sdk.AccAddress(addr.Bytes())
+		suite.bankKeeper.On("BlockedAddr", cosmosAddr).Return(true)
+
+		err := suite.vmKeeper.DeleteNewContract(suite.ctx, addr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "is not allowed to be self-destructed")
+	})
+
+	suite.Run("rejects materialized module account even if not blocked or in permissions table", func() {
+		suite.SetupTest()
+		modAddr := authtypes.NewModuleAddress("custom_module")
+		ethAddr := common.BytesToAddress(modAddr.Bytes())
+		modAcc := authtypes.NewEmptyModuleAccount("custom_module")
+
+		suite.bankKeeper.On("BlockedAddr", modAddr).Return(false)
+		suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{})
+		suite.accKeeper.On("GetAccount", mock.Anything, modAddr).Return(modAcc)
+
+		err := suite.vmKeeper.DeleteNewContract(suite.ctx, ethAddr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "is not allowed to be self-destructed")
+	})
+
+	suite.Run("rejects active EOA with recorded public key", func() {
+		suite.SetupTest()
+		addr := common.HexToAddress("0x4bf7a202cD56FC6c4D84a862a43DDFa9F7AaEF3e")
+		cosmosAddr := sdk.AccAddress(addr.Bytes())
+		acct := authtypes.NewBaseAccountWithAddress(cosmosAddr)
+		suite.Require().NoError(acct.SetPubKey(secp256k1.GenPrivKey().PubKey()))
+
+		suite.bankKeeper.On("BlockedAddr", cosmosAddr).Return(false)
+		suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{})
+		suite.accKeeper.On("GetAccount", mock.Anything, cosmosAddr).Return(acct)
+
+		err := suite.vmKeeper.DeleteNewContract(suite.ctx, addr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+	})
+
+	suite.Run("rejects EIP-7702 delegated EOA", func() {
+		suite.SetupTest()
+		addr := common.HexToAddress("0x4bf7a202cD56FC6c4D84a862a43DDFa9F7AaEF3e")
+		cosmosAddr := sdk.AccAddress(addr.Bytes())
+		delegation := ethtypes.AddressToDelegation(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+		codeHash := crypto.Keccak256(delegation)
+		suite.vmKeeper.SetCodeHash(suite.ctx, addr.Bytes(), codeHash)
+		suite.vmKeeper.SetCode(suite.ctx, codeHash, delegation)
+
+		suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{})
+		suite.bankKeeper.On("BlockedAddr", cosmosAddr).Return(false)
+		suite.accKeeper.On("GetAccount", mock.Anything, cosmosAddr).
+			Return(authtypes.NewBaseAccountWithAddress(cosmosAddr))
+
+		err := suite.vmKeeper.DeleteNewContract(suite.ctx, addr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+	})
+
+	suite.Run("rejects constructor self-destruct with staking positions", func() {
+		suite.SetupTest()
+		addr := common.HexToAddress("0x4bf7a202cD56FC6c4D84a862a43DDFa9F7AaEF3e")
+		cosmosAddr := sdk.AccAddress(addr.Bytes())
+		suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{})
+		suite.bankKeeper.On("BlockedAddr", cosmosAddr).Return(false)
+		suite.accKeeper.On("GetAccount", mock.Anything, cosmosAddr).
+			Return(authtypes.NewBaseAccountWithAddress(cosmosAddr))
+		suite.stakingKeeper.On("GetAllDelegatorDelegations", mock.Anything, cosmosAddr).
+			Return([]stakingtypes.Delegation{{DelegatorAddress: cosmosAddr.String(), ValidatorAddress: sdk.ValAddress("val").String()}}, nil)
+
+		err := suite.vmKeeper.DeleteNewContract(suite.ctx, addr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "staking positions")
+	})
+
+	suite.Run("DeleteAccount still rejects EOA with empty code", func() {
+		suite.SetupTest()
+		addr := common.HexToAddress("0x4bf7a202cD56FC6c4D84a862a43DDFa9F7AaEF3e")
+		cosmosAddr := sdk.AccAddress(addr.Bytes())
+		suite.accKeeper.On("GetModulePermissions").Return(map[string]authtypes.PermissionsForAddress{})
+		suite.bankKeeper.On("BlockedAddr", cosmosAddr).Return(false)
+		suite.accKeeper.On("GetAccount", mock.Anything, cosmosAddr).
+			Return(authtypes.NewBaseAccountWithAddress(cosmosAddr))
+
+		err := suite.vmKeeper.DeleteAccount(suite.ctx, addr)
+		suite.Require().Error(err)
+		suite.Require().ErrorContains(err, "only smart contracts can be self-destructed")
+	})
 }
 
 func (suite *KeeperTestSuite) TestAddPreinstalls() {

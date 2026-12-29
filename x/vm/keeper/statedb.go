@@ -6,6 +6,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -30,15 +31,24 @@ var _ statedb.Keeper = &Keeper{}
 // StateDB Keeper implementation
 // ----------------------------------------------------------------------------
 
+// isReservedModuleAddress reports whether addr is reserved by name in the
+// x/auth module permission table (even if not yet materialised in store).
+func (k *Keeper) isReservedModuleAddress(addr sdk.AccAddress) bool {
+	for _, perms := range k.accountKeeper.GetModulePermissions() {
+		if perms.GetAddress().Equals(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // isModuleAddress reports whether addr is reserved for a module account:
 // either its name is in the module permission table (which x/auth
 // materialises lazily, so there may be no stored account yet) or the
 // stored account is a module account.
 func (k *Keeper) isModuleAddress(ctx sdk.Context, addr sdk.AccAddress) bool {
-	for _, perms := range k.accountKeeper.GetModulePermissions() {
-		if perms.GetAddress().Equals(addr) {
-			return true
-		}
+	if k.isReservedModuleAddress(addr) {
+		return true
 	}
 	if acct := k.accountKeeper.GetAccount(ctx, addr); acct != nil {
 		_, isModule := acct.(sdk.ModuleAccountI)
@@ -407,16 +417,61 @@ func (k *Keeper) hasStakingPositions(ctx sdk.Context, cosmosAddr sdk.AccAddress)
 // - remove the code hash
 // - remove auth account
 func (k *Keeper) DeleteAccount(ctx sdk.Context, addr common.Address) error {
-	ctx, span := ctx.StartSpan(tracer, "DeleteAccount", trace.WithAttributes(attribute.String("address", addr.Hex())))
-	defer span.End()
+	return k.deleteAccount(ctx, addr, false)
+}
+
+// DeleteNewContract handles self-destruct for a contract created in the same
+// transaction (EIP-6780), including one that self-destructed during its
+// constructor before any runtime code was stored.
+// Ethereum-only EOAs may have a nil PubKey in x/auth, so callers must only
+// invoke DeleteNewContract for addresses verified as created in the current
+// transaction (StateDB tracks newContract and reconciles burned supply on Commit).
+func (k *Keeper) DeleteNewContract(ctx sdk.Context, addr common.Address) error {
+	return k.deleteAccount(ctx, addr, true)
+}
+
+func (k *Keeper) deleteAccount(ctx sdk.Context, addr common.Address, isNewContract bool) (err error) {
+	ctx, span := ctx.StartSpan(tracer, "DeleteAccount", trace.WithAttributes(
+		attribute.String("address", addr.Hex()),
+		attribute.Bool("is_new_contract", isNewContract),
+	))
+	defer func() { evmtrace.EndSpanErr(span, err) }()
+
 	cosmosAddr := sdk.AccAddress(addr.Bytes())
+
+	// Never allow self-destruct to target a blocked address (e.g. precompiles)
+	// or a reserved module account (even if not yet materialised in x/auth).
+	if k.bankWrapper.BlockedAddr(cosmosAddr) || k.isReservedModuleAddress(cosmosAddr) {
+		return errorsmod.Wrapf(errortypes.ErrUnauthorized, "%s is not allowed to be self-destructed", cosmosAddr)
+	}
+
 	acct := k.accountKeeper.GetAccount(ctx, cosmosAddr)
 	if acct == nil {
 		return nil
 	}
 
-	// NOTE: only Ethereum contracts can be self-destructed
-	if !k.IsContract(ctx, addr) {
+	// Never allow self-destruct to target a materialised module account.
+	if _, isModule := acct.(sdk.ModuleAccountI); isModule {
+		return errorsmod.Wrapf(errortypes.ErrUnauthorized, "%s is not allowed to be self-destructed", cosmosAddr)
+	}
+
+	// NOTE: only Ethereum contracts can be self-destructed.
+	// EIP-7702 delegated accounts and active EOAs with a recorded public key
+	// must never be self-destructed.
+	// A contract created in the same transaction (EIP-6780) may self-destruct
+	// during its constructor before any runtime code is stored.
+	if isNewContract {
+		if acct.GetPubKey() != nil {
+			return errors.New("only smart contracts can be self-destructed")
+		}
+		codeHash := k.GetCodeHash(ctx, addr)
+		if !types.IsEmptyCodeHash(codeHash.Bytes()) {
+			code := k.GetCode(ctx, codeHash)
+			if _, delegated := ethtypes.ParseDelegation(code); delegated {
+				return errors.New("only smart contracts can be self-destructed")
+			}
+		}
+	} else if !k.IsContract(ctx, addr) {
 		return errors.New("only smart contracts can be self-destructed")
 	}
 
@@ -431,8 +486,7 @@ func (k *Keeper) DeleteAccount(ctx sdk.Context, addr common.Address) error {
 	}
 
 	// set account to a base account to set the whole balance as spendable
-	baseAccount := k.accountKeeper.GetAccount(ctx, cosmosAddr)
-	k.accountKeeper.SetAccount(ctx, authtypes.NewBaseAccount(cosmosAddr, baseAccount.GetPubKey(), baseAccount.GetAccountNumber(), baseAccount.GetSequence()))
+	k.accountKeeper.SetAccount(ctx, authtypes.NewBaseAccount(cosmosAddr, acct.GetPubKey(), acct.GetAccountNumber(), acct.GetSequence()))
 
 	if err := k.SetBalanceWithLocked(ctx, addr, new(uint256.Int), new(big.Int)); err != nil {
 		return err
