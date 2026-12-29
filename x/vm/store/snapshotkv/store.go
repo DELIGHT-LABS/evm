@@ -44,6 +44,9 @@ func (cs *Store) Commit() {
 	// commit in order from top to bottom
 	for i := len(cs.cacheStores) - 1; i >= 0; i-- {
 		cs.cacheStores[i].Write()
+		if inv, ok := cs.cacheStores[i].(interface{ invalidate() }); ok {
+			inv.invalidate()
+		}
 	}
 	cs.initialStore.Write()
 	cs.cacheStores = nil
@@ -52,7 +55,14 @@ func (cs *Store) Commit() {
 // Snapshot pushes a new cached store to the stack,
 // and returns the index of it.
 func (cs *Store) Snapshot() int {
-	cs.cacheStores = append(cs.cacheStores, cs.CurrentStore().CacheWrap())
+	switch current := cs.CurrentStore().(type) {
+	case storetypes.KVStore:
+		cs.cacheStores = append(cs.cacheStores, NewCache(current))
+	case storetypes.ObjKVStore:
+		cs.cacheStores = append(cs.cacheStores, NewObjCache(current))
+	default:
+		cs.cacheStores = append(cs.cacheStores, current.CacheWrap())
+	}
 	return len(cs.cacheStores) - 1
 }
 
@@ -63,6 +73,11 @@ func (cs *Store) Snapshot() int {
 func (cs *Store) RevertToSnapshot(target int) {
 	if target < 0 || target >= len(cs.cacheStores) {
 		panic(fmt.Errorf("snapshot index %d out of bound [%d..%d)", target, 0, len(cs.cacheStores)))
+	}
+	for _, store := range cs.cacheStores[target:] {
+		if inv, ok := store.(interface{ invalidate() }); ok {
+			inv.invalidate()
+		}
 	}
 	cs.cacheStores = cs.cacheStores[:target]
 }

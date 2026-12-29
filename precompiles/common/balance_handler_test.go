@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -155,7 +154,8 @@ func TestAfterBalanceChange(t *testing.T) {
 	tKey := storetypes.NewTransientStoreKey("test_t")
 	ctx := sdktestutil.DefaultContext(storeKey, tKey)
 
-	stateDB := statedb.New(ctx, mocks.NewEVMKeeper(), statedb.NewEmptyTxConfig())
+	keeper := mocks.NewEVMKeeper()
+	stateDB := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
 
 	_, addrs, err := testutil.GeneratePrivKeyAddressPairs(2)
 	require.NoError(t, err)
@@ -165,7 +165,9 @@ func TestAfterBalanceChange(t *testing.T) {
 	receiver := common.BytesToAddress(receiverAcc)
 
 	// initial balance for spender
-	stateDB.AddBalance(spender, uint256.NewInt(5), tracing.BalanceChangeUnspecified)
+	require.NoError(t, keeper.SetAccount(ctx, spender, statedb.Account{Balance: uint256.NewInt(5)}))
+	require.Equal(t, uint256.NewInt(5), stateDB.GetBalance(spender))
+	require.True(t, stateDB.GetBalance(receiver).IsZero())
 
 	bankKeeper := cmnmocks.NewBankKeeper(t)
 	bankModuleAccAddr := authtypes.NewModuleAddress(banktypes.ModuleName)
@@ -179,6 +181,8 @@ func TestAfterBalanceChange(t *testing.T) {
 	bh := bhf.NewBalanceHandler()
 	bh.BeforeBalanceChange(ctx)
 
+	require.NoError(t, keeper.SetAccount(ctx, spender, statedb.Account{Balance: uint256.NewInt(2)}))
+	require.NoError(t, keeper.SetAccount(ctx, receiver, statedb.Account{Balance: uint256.NewInt(3)}))
 	coins := sdk.NewCoins(sdk.NewInt64Coin(evmtypes.GetEVMCoinDenom(), 3))
 	ctx.EventManager().EmitEvents(sdk.Events{
 		banktypes.NewCoinSpentEvent(spenderAcc, coins),
@@ -219,14 +223,16 @@ func TestAfterBalanceChangeSkipsNonEVMAddresses(t *testing.T) {
 				storeKey := storetypes.NewKVStoreKey("test")
 				tKey := storetypes.NewTransientStoreKey("test_t")
 				ctx := sdktestutil.DefaultContext(storeKey, tKey)
-				stateDB := statedb.New(ctx, mocks.NewEVMKeeper(), statedb.NewEmptyTxConfig())
+				keeper := mocks.NewEVMKeeper()
+				stateDB := statedb.New(ctx, keeper, statedb.NewEmptyTxConfig())
 
 				addr := sdk.AccAddress(make([]byte, tc.length))
 				for i := range addr {
 					addr[i] = byte(i + 1)
 				}
 				evmAddr := common.BytesToAddress(addr.Bytes())
-				stateDB.AddBalance(evmAddr, uint256.NewInt(5), tracing.BalanceChangeUnspecified)
+				require.NoError(t, keeper.SetAccount(ctx, evmAddr, statedb.Account{Balance: uint256.NewInt(5)}))
+				require.Equal(t, uint256.NewInt(5), stateDB.GetBalance(evmAddr))
 
 				bankKeeper := cmnmocks.NewBankKeeper(t)
 				bankKeeper.Mock.On("BlockedAddr", mock.AnythingOfType("types.AccAddress")).Return(false).Maybe()
@@ -234,21 +240,21 @@ func TestAfterBalanceChangeSkipsNonEVMAddresses(t *testing.T) {
 				bh.BeforeBalanceChange(ctx)
 
 				coins := sdk.NewCoins(sdk.NewInt64Coin(evmtypes.GetEVMCoinDenom(), 3))
+				nativeBalance := uint256.NewInt(8)
 				if eventType == banktypes.EventTypeCoinSpent {
+					nativeBalance = uint256.NewInt(2)
 					ctx.EventManager().EmitEvent(banktypes.NewCoinSpentEvent(addr, coins))
 				} else {
 					ctx.EventManager().EmitEvent(banktypes.NewCoinReceivedEvent(addr, coins))
 				}
 
+				// Make a mistaken reconciliation of the padded/truncated address observable.
+				require.NoError(t, keeper.SetAccount(ctx, evmAddr, statedb.Account{Balance: nativeBalance}))
 				require.NoError(t, bh.AfterBalanceChange(ctx, stateDB))
 
 				expectedBalance := "5"
 				if tc.length == common.AddressLength {
-					if eventType == banktypes.EventTypeCoinSpent {
-						expectedBalance = "2"
-					} else {
-						expectedBalance = "8"
-					}
+					expectedBalance = nativeBalance.String()
 				}
 				require.Equal(t, expectedBalance, stateDB.GetBalance(evmAddr).String())
 			})
