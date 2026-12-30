@@ -14,7 +14,8 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
-// NewBranch creates a synchronous, discard-only execution over ctx's SDK state.
+// NewBranch creates a synchronous, discard-only execution over ctx's SDK state
+// with an isolated precompile call budget.
 // If parent is provided, EVM reads inherit its accounts, code and slots without flushing it.
 func NewBranch(ctx sdk.Context, keeper Keeper, parent *StateDB) *StateDB {
 	ctx, _ = BranchContext(ctx)
@@ -32,7 +33,7 @@ func NewBranch(ctx sdk.Context, keeper Keeper, parent *StateDB) *StateDB {
 		}
 		keeper = overlay
 	}
-	return New(ctx, keeper, NewEmptyTxConfig())
+	return newStateDB(ctx, keeper, NewEmptyTxConfig(), true)
 }
 
 // parentStateOverlay reads the parent's live EVM objects before falling back to the child's SDK store.
