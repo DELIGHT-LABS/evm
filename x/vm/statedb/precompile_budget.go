@@ -19,12 +19,15 @@ type precompileCallScopeKey struct{}
 
 // Nested StateDBs share the top-level resolver and counts, including when a
 // nested execution detaches its own tracer. Reverts never refund call quotas.
+// An isolated scope (used by discard-only branches) enforces MaxPrecompileCalls
+// independently without binding to any enclosing tracer's UserOp budget.
 type precompileCallScope struct {
 	calls          uint64
 	manager        *vmtracer.Manager
 	resolve        func() (index uint64, sessionHook, ok bool)
 	ops            map[uint64]*userOpCalls
 	journalEnabled bool
+	isolated       bool
 }
 
 type userOpCalls struct {
@@ -41,6 +44,9 @@ func (s *StateDB) initPrecompileBudget() {
 		return
 	}
 	scope := s.precompileScope
+	if scope == nil || scope.isolated {
+		return
+	}
 	if s.nestedPrecompile {
 		if scope.journalEnabled {
 			store.EnableJournal()
