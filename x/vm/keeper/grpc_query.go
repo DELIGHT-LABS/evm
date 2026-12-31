@@ -701,7 +701,7 @@ func (k *Keeper) withSimulationBaseline(ctx sdk.Context, input txCandidateInput)
 func (k *Keeper) simulationBaseline(ctx sdk.Context, input txCandidateInput) (*statedb.StateDB, sdk.Context, error) {
 	ctx = k.prepareOverrideContext(ctx, input.overrides)
 	db := statedb.New(ctx, k, input.txConfig)
-	if err := input.overrides.Apply(db, overriddenPrecompilesFromContext(ctx)); err != nil {
+	if err := input.overrides.Apply(db, overriddenPrecompilesFromContext(ctx).contracts); err != nil {
 		return nil, sdk.Context{}, fmt.Errorf("failed to apply state override: %w", err)
 	}
 	return db, ctx, nil

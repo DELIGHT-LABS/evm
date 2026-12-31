@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -395,14 +396,27 @@ func (k *Keeper) prepareOverrideContext(ctx sdk.Context, overrides *rpctypes.Sta
 	blockTime := uint64(ctx.BlockTime().Unix()) // #nosec G115 -- matches EVM block time
 	rules := types.GetEthChainConfig().Rules(big.NewInt(ctx.BlockHeight()), true, blockTime)
 	precompiles := vm.ActivePrecompiledContracts(rules)
+	coldStaticAddresses := make(map[common.Address]struct{})
 	params := k.GetParams(ctx)
 	for _, precompileAddr := range params.ActiveStaticPrecompiles {
 		address := common.HexToAddress(precompileAddr)
 		if precompile, found := k.precompiles[address]; found {
+			// The normal CallHook loads these only after the opcode charges for access.
+			if _, warm := precompiles[address]; !warm {
+				coldStaticAddresses[address] = struct{}{}
+			}
 			precompiles[address] = precompile
 		}
 	}
-	return withOverriddenPrecompiles(ctx, precompiles)
+	// Explicit moves keep their existing initial warmth at the new address.
+	for _, account := range *overrides {
+		if account.MovePrecompileTo != nil {
+			delete(coldStaticAddresses, *account.MovePrecompileTo)
+		}
+	}
+	return withOverriddenPrecompiles(ctx, overriddenPrecompiles{
+		contracts: precompiles, coldStaticAddresses: coldStaticAddresses,
+	})
 }
 
 // executeMessage runs the shared EVM core. Only direct callers commit here.
@@ -427,10 +441,10 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	}
 	ethCfg := types.GetEthChainConfig()
 	precompiles := overriddenPrecompilesFromContext(ctx)
-	if err := input.overrides.Apply(stateDB, precompiles); err != nil {
+	if err := input.overrides.Apply(stateDB, precompiles.contracts); err != nil {
 		return messageResult{}, errorsmod.Wrap(err, "failed to apply state override")
 	}
-	evm, restoreCodeReader := k.newEVMWithOverridePrecompiles(ctx, msg, cfg, tracingHooks, stateDB, precompiles == nil)
+	evm, restoreCodeReader := k.newEVMWithOverridePrecompiles(ctx, msg, cfg, tracingHooks, stateDB, precompiles.contracts == nil)
 	defer func() {
 		if restoreCodeReader != nil {
 			restoreCodeReader()
@@ -438,8 +452,8 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	}()
 	// Gas limit suffices for the floor data cost (EIP-7623)
 	rules := ethCfg.Rules(evm.Context.BlockNumber, true, evm.Context.Time)
-	if precompiles != nil {
-		evm.WithPrecompiles(precompiles)
+	if precompiles.contracts != nil {
+		evm.WithPrecompiles(precompiles.contracts)
 	}
 
 	leftoverGas := msg.GasLimit
@@ -505,7 +519,14 @@ func (k *Keeper) executeMessage(ctx sdk.Context, stateDB *statedb.StateDB, input
 	// under contexts where ante handlers are not run, for example `eth_call` and `eth_estimateGas`.
 	// If we're in a nested precompile scenario, then we don't want to prepare the stateDB a second time.
 	if !callFromPrecompile {
-		stateDB.Prepare(rules, msg.From, common.Address{}, msg.To, evm.ActivePrecompiles(), msg.AccessList)
+		warmPrecompiles := evm.ActivePrecompiles()
+		if len(precompiles.coldStaticAddresses) != 0 {
+			warmPrecompiles = slices.DeleteFunc(warmPrecompiles, func(addr common.Address) bool {
+				_, cold := precompiles.coldStaticAddresses[addr]
+				return cold
+			})
+		}
+		stateDB.Prepare(rules, msg.From, common.Address{}, msg.To, warmPrecompiles, msg.AccessList)
 	}
 
 	convertedValue, err := utils.Uint256FromBigInt(msg.Value)
