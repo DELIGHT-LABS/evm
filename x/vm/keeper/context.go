@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
 
 	"github.com/cosmos/evm/x/vm/statedb"
@@ -47,15 +48,20 @@ func EVMViewStateFromContext(ctx sdk.Context) *statedb.StateDB {
 	return live
 }
 
-// Nested views inherit the full precompile set after state overrides.
+// Nested views inherit the precompile set and its access-list rules.
 type overriddenPrecompilesKey struct{}
 
-func withOverriddenPrecompiles(ctx sdk.Context, precompiles vm.PrecompiledContracts) sdk.Context {
+type overriddenPrecompiles struct {
+	contracts           vm.PrecompiledContracts
+	coldStaticAddresses map[common.Address]struct{}
+}
+
+func withOverriddenPrecompiles(ctx sdk.Context, precompiles overriddenPrecompiles) sdk.Context {
 	return ctx.WithValue(overriddenPrecompilesKey{}, precompiles)
 }
 
-func overriddenPrecompilesFromContext(ctx sdk.Context) vm.PrecompiledContracts {
-	precompiles, _ := ctx.Value(overriddenPrecompilesKey{}).(vm.PrecompiledContracts)
+func overriddenPrecompilesFromContext(ctx sdk.Context) overriddenPrecompiles {
+	precompiles, _ := ctx.Value(overriddenPrecompilesKey{}).(overriddenPrecompiles)
 	return precompiles
 }
 
